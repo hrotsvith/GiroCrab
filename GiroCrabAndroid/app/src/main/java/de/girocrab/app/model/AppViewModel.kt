@@ -86,6 +86,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -905,6 +906,11 @@ class AppViewModel(
 
     /** Bookings after scope, search and filter, newest first. */
     val visibleBookings: StateFlow<List<Booking>> = _state
+        // Markieren, Laden und Meldungen ändern die Liste nicht: nur bei neuen Eingaben neu filtern.
+        .distinctUntilChanged { a, b ->
+            a.data === b.data && a.scope == b.scope && a.filter == b.filter && a.search == b.search &&
+                a.splitShownCents === b.splitShownCents
+        }
         .map { filterBookings(it) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
@@ -937,6 +943,7 @@ class AppViewModel(
     var streamTotalsLoad: Job? = null
     @Volatile private var analyticsGen = 0
     @Volatile private var selectionKpiGen = 0
+    private var selectionKpiDebounce: Job? = null
     /** Zählt die Händler-Historie-Reads: eine späte Antwort darf keine neuere Buchung überschreiben. */
     @Volatile private var merchantHistoryGen = 0
     /** #3927: Zählt die Depotverlauf-Reads; eine späte Antwort gehört nicht in den neuen Tresor. */
@@ -3327,7 +3334,34 @@ class AppViewModel(
         }
     }
 
+    /**
+     * Setzt Suchtext und Filter in einem Schritt. Eine explizite Kategorie oder „ohne Kategorie“
+     * gewinnt; sonst wird die Kategorie aus dem Suchtext neu aufgelöst und bei leerer Suche
+     * wieder entfernt (CodeRabbit review).
+     */
+    fun setSearchAndFilter(text: String, filter: BookingFilter) {
+        val state = _state.value
+        val derived = SearchQueryParser.analyze(text, state.data.categories).categoryId
+        val explicit = filter.categoryId != null || filter.uncategorizedOnly
+        val nextCategory = if (explicit) filter.categoryId else derived
+        val applied = if (!explicit && nextCategory != null && nextCategory == derived) derived else null
+        _state.update { s ->
+            s.copy(
+                search = text,
+                filter = filter.copy(categoryId = nextCategory),
+                searchAppliedCategoryId = applied,
+                selectedBookingIds = emptySet(),
+            )
+        }
+        refreshSelectionKpi()
+        reloadFlowTotals()
+        reloadSplitShownCents()
+    }
+
     fun setRecoveryKey(key: String?) = _state.update { it.copy(recoveryKey = key) }
+
+    /** Jump from the analyses: exactly what the tapped sum is made of, without an older search text. */
+    fun showFromAnalytics(filter: BookingFilter) = setSearchAndFilter("", filter)
 
     /** Wie iOS: selection_flow hängt an Konten und Zeitraum, nicht an der lokalen Suche. */
     fun setFilter(filter: BookingFilter) {
@@ -3378,6 +3412,7 @@ class AppViewModel(
 
     /** Long-Press/erkannter Tap: die Buchung kommt zur Auswahl hinzu oder fällt heraus. */
     fun toggleBookingSelection(id: String) {
+        selectionKpiDebounce?.cancel()
         _state.update { s ->
             val next = if (id in s.selectedBookingIds) s.selectedBookingIds - id else s.selectedBookingIds + id
             s.copy(selectedBookingIds = next)
@@ -3385,13 +3420,27 @@ class AppViewModel(
         refreshSelectionKpi()
     }
 
+    /** Setzt die Auswahl beim Ziehen über mehrere Zeilen. */
+    fun setBookingSelection(ids: Set<String>) {
+        if (ids == _state.value.selectedBookingIds) return
+        _state.update { it.copy(selectedBookingIds = ids) }
+        // Drag selection changes many rows per second; coalesce the KPI read to the final set.
+        selectionKpiDebounce?.cancel()
+        selectionKpiDebounce = viewModelScope.launch {
+            delay(150)
+            refreshSelectionKpi()
+        }
+    }
+
     /** Auswahl auf genau diese Buchung setzen (iOS `selectBooking`). */
     fun selectBooking(id: String) {
+        selectionKpiDebounce?.cancel()
         _state.update { it.copy(selectedBookingIds = setOf(id)) }
         refreshSelectionKpi()
     }
 
     fun clearSelection() {
+        selectionKpiDebounce?.cancel()
         _state.update { it.copy(selectedBookingIds = emptySet()) }
         refreshSelectionKpi()
     }
@@ -11088,7 +11137,12 @@ class AppViewModel(
                         it.splits.any { part -> part.categoryId == categoryId }
                 }
                 .filter { f.tagId == null || f.tagId in it.tagIds }
-                .filter { !f.uncategorizedOnly || it.categoryId == null }
+                .filter { b ->
+                    // Wie der Kern: erkannte Umbuchungen sind keine offene Arbeit, und bei einer
+                    // aufgeteilten Buchung zählen ihre Teile.
+                    !f.uncategorizedOnly || !b.isTransfer &&
+                        if (b.splits.isEmpty()) b.categoryId == null else b.splits.any { it.categoryId == null }
+                }
                 .filter { f.from == null || !it.bookingDate.isBefore(f.from) }
                 .filter { f.to == null || !it.bookingDate.isAfter(f.to) }
                 .filter { b ->

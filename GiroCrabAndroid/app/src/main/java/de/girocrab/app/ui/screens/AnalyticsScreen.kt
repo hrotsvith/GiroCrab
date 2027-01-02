@@ -341,7 +341,7 @@ fun AnalyticsScreen(
                             fraction = if (total > 0) c.cents.toFloat() / total else 0f,
                             amount = formatEur(-c.cents, hide),
                             onClick = {
-                                vm.setFilter(
+                                vm.showFromAnalytics(
                                     BookingFilter(
                                         direction = Direction.Expense,
                                         categoryId = c.id,
@@ -569,7 +569,7 @@ fun AnalyticsScreen(
             val totalAbs = tags.sumOf { kotlin.math.abs(it.netCents) }
             Card(
                 Modifier.fillMaxWidth().clickable {
-                    vm.setFilter(BookingFilter(tagId = t.id, from = periodStart))
+                    vm.showFromAnalytics(BookingFilter(tagId = t.id, from = periodStart))
                     onShowBookings()
                 },
                 shape = MaterialTheme.shapes.medium,

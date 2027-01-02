@@ -161,6 +161,21 @@ enum class MainTab(val label: String, val icon: ImageVector) {
     More("Mehr", Icons.Default.MoreHoriz),
 }
 
+/**
+ * Key of a tab's saved state in the destination-level [androidx.compose.runtime.saveable.SaveableStateHolder].
+ * Contains the vault identity, so a different vault never restores the previous vault's filters
+ * (the caller drops stale entries on vault change; a distinct key alone is not enough because
+ * old entries would linger and could be restored by a later switch back).
+ */
+/**
+ * The vault whose saved tab state has to go, or null. Session 0 is the start before any vault is open: what was
+ * restored after the process ended stays until it is clear whether the same vault comes back.
+ */
+internal fun staleTabVault(vaultSession: Int, currentVaultKey: String?, savedVaultKey: String?): String? =
+    savedVaultKey.takeIf { vaultSession > 0 && it != currentVaultKey }
+
+fun bookingsTabStateKey(vaultKey: String?, tab: MainTab): String = "tab-${tab.name}-${vaultKey ?: "none"}"
+
 /** FragmentActivity (not ComponentActivity) because BiometricPrompt requires it. */
 class MainActivity : FragmentActivity() {
     private val vm: AppViewModel by viewModels {
@@ -521,6 +536,9 @@ fun GiroCrabRoot(
     var dialog by rememberSaveable { mutableStateOf<ManagementDialog?>(null) }
     val dialogStateHolder = rememberSaveableStateHolder()
     val scaffoldStateHolder = rememberSaveableStateHolder()
+    // Ziel-Ebene (Tab) statt Widget-Ebene: der SaveableStateHolder bewahrt den Zustand eines
+    // Tab-Inhalts über den Reiterwechsel hinaus, auch wenn der Inhalt aus der Composition fliegt.
+    val tabStateHolder = rememberSaveableStateHolder()
     val accountEditStateHolder = rememberSaveableStateHolder()
     val manualBookingStateHolder = rememberSaveableStateHolder()
     val offlineAccountStateHolder = rememberSaveableStateHolder()
@@ -540,6 +558,11 @@ fun GiroCrabRoot(
         manualBooking = null
     }
     var tab by rememberSaveable { mutableStateOf(MainTab.Bookings) }
+    // Saveable identity of the vault whose tab states currently live in [tabStateHolder]: after
+    // a process death it is restored, so a replacement vault's stale entries can be dropped.
+    var tabHolderVaultKey by rememberSaveable { mutableStateOf<String?>(null) }
+    // Sprünge aus den Analysen in die Umsätze; die Umsätze verwerfen dann ihre eigenen Filter.
+    var analyticsJump by rememberSaveable { mutableStateOf(0) }
     var tabHistory by rememberSaveable(
         stateSaver = listSaver(
             save = { list -> list.map { it.name } },
@@ -609,6 +632,18 @@ fun GiroCrabRoot(
             vm.cancelOfflineAccountCreation()
         }
         if (state.vaultSession > 0) offlineDraftVaultKey = state.currentVaultKey
+    }
+    // Tresor-Wechsel/Ersatz darf den Tab-Zustand des früheren Tresors nicht zeigen: die
+    // SaveableStateHolder-Einträge der alten Tresor-Identität werden gelöscht. Nach einem
+    // Prozess-Tod enthält der wiederhergestellte Holder ebenfalls den alten Stand; der
+    // saveable `tabHolderVaultKey` deckt genau diesen Fall ab. Der Effekt läuft nach dem
+    // Vergessen des alten Providers (der dort gespeichert hat), die Löschung überschreibt
+    // die Ablage also nicht.
+    LaunchedEffect(state.vaultSession, state.currentVaultKey) {
+        staleTabVault(state.vaultSession, state.currentVaultKey, tabHolderVaultKey)?.let { stale ->
+            MainTab.entries.forEach { t -> tabStateHolder.removeState(bookingsTabStateKey(stale, t)) }
+        }
+        if (state.vaultSession > 0) tabHolderVaultKey = state.currentVaultKey
     }
     // Creation completion lives in the ViewModel: after Activity recreation the current
     // composition observes it and closes its restored sheet / drops its saved draft.
@@ -980,7 +1015,12 @@ fun GiroCrabRoot(
                         modifier = Modifier.align(Alignment.TopCenter),
                     )
                     else -> when (tab) {
-                        MainTab.Bookings -> Column(Modifier.fillMaxSize()) {
+                        // Ziel-Ebene: der Provider bewahrt die rememberSaveable-Filter der
+                        // Umsätze über den Reiterwechsel, ohne sie in den ViewModel zu heben.
+                        MainTab.Bookings -> tabStateHolder.SaveableStateProvider(
+                            bookingsTabStateKey(state.currentVaultKey, MainTab.Bookings),
+                        ) {
+                          Column(Modifier.fillMaxSize()) {
                           AnnouncementsBanner(
                             announcements = state.announcements,
                             dismissedIds = state.dismissedAnnouncementIds,
@@ -991,6 +1031,8 @@ fun GiroCrabRoot(
                             bookings = visible,
                             onSearch = vm::setSearch,
                             onFilter = vm::setFilter,
+                            onSearchAndFilter = vm::setSearchAndFilter,
+                            analyticsJump = analyticsJump,
                             onFetch = {
                                 val accountId = (state.scope as? Scope.OneAccount)?.accountId
                                 if (accountId != null) vm.startAccountSync(accountId) else vm.requestSyncAll()
@@ -1001,7 +1043,15 @@ fun GiroCrabRoot(
                             onMarkAllChecked = vm::markAllChecked,
                             selectedIds = state.selectedBookingIds,
                             onToggleSelection = vm::toggleBookingSelection,
+                            onSetSelection = vm::setBookingSelection,
                             onClearSelection = vm::clearSelection,
+                            onScope = { scope ->
+                                when (scope) {
+                                    Scope.All -> vm.selectAll()
+                                    is Scope.Group -> vm.selectGroup(scope.groupId)
+                                    is Scope.OneAccount -> vm.selectAccount(scope.accountId)
+                                }
+                            },
                             onApplySuggestion = vm::setCategory,
                             onSetCategory = vm::setCategoryForBookings,
                             onClearScope = vm::selectAll,
@@ -1020,6 +1070,7 @@ fun GiroCrabRoot(
                             },
                             modifier = Modifier.weight(1f),
                           )
+                          }
                         }
                         MainTab.Accounts -> Column(Modifier.fillMaxSize()) {
                           // Das Abruf-Ergebnis steht als eigene, benannte Karte oben — nicht
@@ -1073,7 +1124,7 @@ fun GiroCrabRoot(
                             onImportFile = onImportFile,
                           )
                         }
-                        MainTab.Analytics -> AnalyticsScreen(state, vm, onShowBookings = { navigateTo(MainTab.Bookings) })
+                        MainTab.Analytics -> AnalyticsScreen(state, vm, onShowBookings = { analyticsJump++; navigateTo(MainTab.Bookings) })
                         MainTab.Payments -> if (locked) {
                             // TransferRunDialogs is a sheet window and would sit above the lock;
                             // transferChallenge is ViewModel state, so the TAN step returns
