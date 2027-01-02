@@ -243,6 +243,38 @@ final class SyncBatchTests: XCTestCase {
         XCTAssertNil(model.setupRequest)
     }
 
+    /// "Alle abbrechen" in the moment a login begins, before it has a bank dialog: it must not go on after that.
+    func testCancelAllEndsALoginThatHasOnlyJustBegun() async throws {
+        let logins = batch
+        try XCTSkipIf(logins.count < 3, "demo vault needs at least three logins")
+        // no policy to wait for: the login begins within the call, and its bank dialog one turn later
+        model.bankingPolicy = BankingPolicy(publicKeys: [], store: MemoryBankingPolicyStore(),
+                                            fetcher: nil, bundled: nil, distribution: .developerID,
+                                            bundleVersion: "1")
+        for first in [true, false] {
+            model.requestSyncAll()
+            if !first { // the next one begins right after the one before
+                try await waitForChallenge(of: logins[0])
+                model.handle(.finished(summary: try summary(imported: 0)), connection: logins[0])
+            }
+            let begun = first ? logins[0] : logins[1]
+            XCTAssertEqual(model.syncingConnectionID, begun.id)
+            XCTAssertNil(model.activeSession, "precondition: no bank dialog yet")
+            model.cancelAllSync()
+            XCTAssertNil(model.syncingConnectionID, "first login: \(first)")
+            XCTAssertEqual(model.syncRun?.isFinished, true)
+            XCTAssertEqual(model.syncRun?.status(of: begun.id), .skipped(reason: AppModel.syncRunCancelled))
+
+            // the next fetch is the one on screen, and nothing of the cancelled one comes in between
+            model.retryInSyncRun(logins[2].id)
+            try await waitForChallenge(of: logins[2])
+            XCTAssertEqual(model.syncingConnectionID, logins[2].id)
+            model.cancelAllSync()
+            try await waitUntil("run over") { model.syncingConnectionID == nil }
+            model.closeSyncRun()
+        }
+    }
+
     /// A failed login ends only itself (#1041): its row shows the error, no alert
     /// stops the run, and it goes on with the next login right away.
     func testAFailedLoginIsShownInItsRowAndTheRunGoesOn() async throws {

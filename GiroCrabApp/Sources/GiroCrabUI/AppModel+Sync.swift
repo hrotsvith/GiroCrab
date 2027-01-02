@@ -1425,8 +1425,9 @@ extension AppModel {
         if inRun { syncQueue = [] }
         syncRun?.skipRemaining(reason: Self.syncRunCancelled)
         syncRunBrowserImports = [:]
-        // The bank dialog of a login given up before still closes: whoever ended it goes on after it.
-        if inRun || fetchGeneration != syncGeneration, s == nil, syncingConnectionID != nil { return }
+        // The bank dialog of a login given up before still closes: whoever ended it goes on after it. Without a session
+        // but not given up, the fetch has only just begun (`startSync`): that one ends here.
+        if fetchGeneration != syncGeneration, s == nil, syncingConnectionID != nil { return }
         syncGeneration &+= 1
         let generation = syncGeneration
         guard inRun || pausing != nil, let session = s else {
