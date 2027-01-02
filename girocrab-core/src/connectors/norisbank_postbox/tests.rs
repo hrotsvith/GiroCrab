@@ -145,7 +145,8 @@ fn statement_lands_on_the_account_its_file_name_names_once() {
     assert!(
         vault
             .clone()
-            .import_postbox_download(c, by_number.into(), PDF.to_vec())
+            // another statement: other bytes (the same content is one document, #4111)
+            .import_postbox_download(c, by_number.into(), [PDF, b"\n%43"].concat())
             .unwrap()
     );
     assert_eq!(
@@ -168,6 +169,41 @@ fn statement_lands_on_the_account_its_file_name_names_once() {
 }
 
 #[test]
+fn a_download_already_in_the_vault_is_not_stored_again() {
+    // #4111: the same PDF came in through a file import, without an account
+    let (vault, c) = vault_with_login("10077777");
+    crate::documents::insert_doc(
+        &vault.db().unwrap(),
+        None,
+        None,
+        "Import",
+        "kontoauszug",
+        "application/pdf",
+        "import.pdf",
+        PDF,
+        "import:1",
+        "",
+    )
+    .unwrap()
+    .unwrap();
+    let name = format!("Kontoauszug_{TOPZINS}EUR_2026-10-30_KK_0000000042.pdf");
+    let download = || {
+        vault
+            .clone()
+            .import_postbox_download(c, name.clone(), PDF.to_vec())
+            .unwrap()
+    };
+    // not counted as stored (#4111), though the copy gets its account below
+    assert!(!download());
+    assert!(!download());
+    // one document, now on the account the file name names
+    assert_eq!(
+        stored(&vault),
+        vec![(Some(2), TOPZINS.into(), "Import".into(), String::new())]
+    );
+}
+
+#[test]
 fn not_a_pdf_is_refused() {
     let (vault, c) = vault_with_login("10077777");
     let html = b"<html>Sitzung abgelaufen</html>".to_vec();
@@ -181,50 +217,31 @@ fn not_a_pdf_is_refused() {
 }
 
 #[test]
-fn without_an_account_in_the_name_the_pdf_text_or_the_only_girokonto_decides() {
-    let accounts = |checking: [bool; 2]| {
-        [(1, GIRO, checking[0]), (2, TOPZINS, checking[1])]
-            .map(|(id, iban, checking)| LoginAccount {
-                id,
-                iban: iban.into(),
-                number: String::new(),
-                checking,
-            })
-            .into_iter()
-            .collect::<Vec<_>>()
-    };
+fn without_an_account_in_the_name_only_one_iban_in_the_pdf_text_decides() {
+    let accounts = [(1, GIRO), (2, TOPZINS)]
+        .map(|(id, iban)| LoginAccount {
+            id,
+            iban: iban.into(),
+            number: String::new(),
+        })
+        .into_iter()
+        .collect::<Vec<_>>();
     let unnamed = parse_file_name("Kontoauszug_2026-10-30.pdf");
     let text = "IBAN DE59 1007 7777 0123 4567 01 Kontoauszug";
-    assert_eq!(
-        document_account(&accounts([true, false]), &unnamed, text),
-        Some(2)
-    );
-    assert_eq!(
-        document_account(&accounts([true, false]), &unnamed, ""),
-        Some(1)
-    );
-    // two Girokonten and nothing to go by: stored without an account
-    assert_eq!(
-        document_account(&accounts([true, true]), &unnamed, ""),
-        None
-    );
-    // two IBANs in the text (a TopZins statement naming its reference Girokonto): unassigned,
-    // not the only Girokonto
+    assert_eq!(document_account(&accounts, &unnamed, text), Some(2));
+    // nothing to go by: stored without an account, not on the only Girokonto (#4112)
+    assert_eq!(document_account(&accounts, &unnamed, ""), None);
+    // two IBANs in the text (a TopZins statement naming its reference Girokonto): unassigned
     let both = format!("{GIRO} {TOPZINS}");
-    assert_eq!(
-        document_account(&accounts([true, false]), &unnamed, &both),
-        None
-    );
+    assert_eq!(document_account(&accounts, &unnamed, &both), None);
     // a name that matches no account falls back like an unnamed one
     let foreign = parse_file_name("Kontoauszug_DE02100777779999999999EUR_2026-10-30_KK_1.pdf");
-    assert_eq!(
-        document_account(&accounts([true, false]), &foreign, text),
-        Some(2)
-    );
+    assert_eq!(document_account(&accounts, &foreign, text), Some(2));
 }
 
 #[test]
 fn a_name_without_a_date_leaves_the_document_date_empty() {
+    // nor an account: none, though the login has one Girokonto (#4112)
     let (vault, c) = vault_with_login("10077777");
     assert!(
         vault
@@ -234,6 +251,6 @@ fn a_name_without_a_date_leaves_the_document_date_empty() {
     );
     assert_eq!(
         stored(&vault),
-        vec![(Some(1), GIRO.into(), "Mitteilung".into(), String::new())]
+        vec![(None, String::new(), "Mitteilung".into(), String::new())]
     );
 }

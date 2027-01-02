@@ -174,8 +174,6 @@ final class QuirionSession {
     @ObservationIgnored private var loginSubmitted = false
     @ObservationIgnored private var autoFetched = false
     @ObservationIgnored private var loggedOutPolls = 0
-    /// Bookings stored so far: a retry for missing PDFs brings none and must not hide them.
-    @ObservationIgnored private var imported = 0
     /// The vault is storing the bookings: ended now, the run would not count them.
     @ObservationIgnored var importing = false
     /// What the user asked for meanwhile, done right after: skip or close, or "Alle abbrechen".
@@ -299,11 +297,11 @@ final class QuirionSession {
                 let summary = try await pin.run { try $0.importQuirionSnapshot(connectionId: connectionId, snapshotJson: snapshot) }
                 // ended meanwhile: a newer attempt of a sync run must not count this import
                 try Task.checkCancellation()
-                let withDocuments = includeDocuments && !model.documentsOffConnectionIDs.contains(connectionId)
-                imported += Int(summary.transactionsImported)
+                model.webLoginImportedInSyncRun(connection, summary)
                 // the bookings are stored; the note stays unless the documents get through too
-                model.webLoginImportedInSyncRun(connectionId, imported: imported,
-                                                note: withDocuments ? String(localized: "PDF-Postbox nicht vollständig abgerufen") : nil)
+                let withDocuments = includeDocuments && !model.documentsOffConnectionIDs.contains(connectionId)
+                let missing = String(localized: "PDF-Postbox nicht vollständig abgerufen")
+                model.setWebLoginNote(connectionId, missing, missing: withDocuments)
                 importing = false
                 if endIfWanted() { throw CancellationError() }
                 var downloaded = 0
@@ -335,7 +333,7 @@ final class QuirionSession {
                 try Task.checkCancellation()
                 model.toast = message
                 if failed == 0 {
-                    model.webLoginImportedInSyncRun(connectionId, imported: imported)
+                    model.setWebLoginNote(connectionId, missing, missing: false)
                     close()
                 }
                 else { notice = message + " " + String(localized: "\(failed) PDFs nicht abrufbar. Ein erneuter Abruf lädt nur fehlende Dokumente.") }

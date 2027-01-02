@@ -38,7 +38,7 @@ SettingsFormSection {
         id: passwordSheet
         confirm: p => {
             if (passwordSheet.restoring) {
-                BackupModel.restoreBackup(section.restorePath, p, (ok, err) => { if (!ok) AppModel.toast = err })
+                restoreQuestion.restore(section.restorePath, p, (ok, err) => { if (!ok && err !== "") AppModel.toast = err })
             } else {
                 section.pendingPassword = p
                 saveLoader.active = true
@@ -48,6 +48,7 @@ SettingsFormSection {
             }
         }
     }
+    RestoreQuestion { id: restoreQuestion }
     // The file dialogs are made on first use: the desktop's native dialog behind a FileDialog
     // can take a while to set up, which held up the Sicherheit pane every time it opened.
     Loader { id: saveLoader; active: false; sourceComponent: Component { FileDialog {
@@ -75,4 +76,25 @@ SettingsFormSection {
             passwordSheet.open()
         }
     } } }
+    // GCI-FD-2: legacy RAH-10 keys are only adopted after an explicit choice.
+    ConfirmDialog {
+        id: confirmLegacyRah10
+        heading: qsTr("Gerätegebundene RAH-10-Schlüssel übernehmen?")
+        message: BackupModel.legacyRah10Pending ? BackupModel.legacyRah10Pending.prompt : ""
+        actionTitle: qsTr("Schlüssel übernehmen")
+        destructive: false
+        secondaryTitle: qsTr("Ohne Schlüssel wiederherstellen")
+        onConfirmed: BackupModel.resolveLegacyRah10Pending(true)
+        onSecondary: BackupModel.resolveLegacyRah10Pending(false)
+        // Dismissal without a choice leaves the vault untouched; callLater lets
+        // onConfirmed/onSecondary clear the pending restore first.
+        onClosed: Qt.callLater(BackupModel.cancelLegacyRah10Pending)
+    }
+    Connections {
+        target: BackupModel
+        function onLegacyRah10PendingChanged() {
+            if (BackupModel.legacyRah10Pending) confirmLegacyRah10.open()
+            else confirmLegacyRah10.close()   // answered, or the vault was locked
+        }
+    }
 }

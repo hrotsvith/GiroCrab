@@ -1,11 +1,17 @@
 package de.girocrab.app.ui.screens
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.KeyboardOptions
@@ -15,12 +21,15 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
+import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -33,6 +42,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -42,9 +52,13 @@ import de.girocrab.app.model.AppUiState
 import de.girocrab.app.model.CryptoPositionRow
 import de.girocrab.app.model.DepotValuePoint
 import de.girocrab.app.model.Holding
+import de.girocrab.app.model.Account
 import de.girocrab.app.model.AccountKind
 import de.girocrab.app.model.ManualLoan
+import de.girocrab.app.model.VaultState
 import de.girocrab.app.model.TangibleAsset
+import de.girocrab.app.model.WealthHistoryPointRow
+import de.girocrab.app.model.CurrencyWealthHistoryRow
 import de.girocrab.app.ui.theme.LocalGiroColors
 import java.text.NumberFormat
 import java.time.LocalDate
@@ -64,7 +78,9 @@ private fun money(cents: Long, currency: String = "EUR", masked: Boolean = false
 private fun pct(value: Double, masked: Boolean): String =
     if (masked) MASK else String.format(Locale.GERMANY, "%+.2f %%", value)
 
-private fun parseDecimal(s: String): Double? = s.trim().replace(".", "").replace(',', '.').toDoubleOrNull()
+/** An interest rate has no grouping: "4.125" and "4,125" are both 4.125 %. */
+internal fun parseRatePct(s: String): Double? =
+    s.trim().takeIf { t -> t.all { it in '0'..'9' || it == '.' || it == ',' } }?.replace(',', '.')?.toDoubleOrNull()
 
 /** Purchase-price input: German grouped comma values and dot-decimal values both work. */
 private fun parsePurchasePrice(s: String): Double? {
@@ -72,8 +88,6 @@ private fun parsePurchasePrice(s: String): Double? {
     if (t.isEmpty()) return null
     return if (',' in t) t.replace(".", "").replace(',', '.').toDoubleOrNull() else t.toDoubleOrNull()
 }
-
-private fun parsePortfolioCents(s: String): Long? = parseDecimal(s)?.let { Math.round(it * 100) }
 
 private fun qtyText(q: Double): String =
     NumberFormat.getNumberInstance(Locale.GERMANY).apply { maximumFractionDigits = 6 }.format(q)
@@ -86,49 +100,178 @@ private fun parseDate(s: String): LocalDate? = runCatching { LocalDate.parse(s.t
 @Composable
 fun PortfolioAndAssetsScreen(
     state: AppUiState,
-    onUpsertLoan: (ManualLoan) -> Unit,
+    onUpsertLoan: (ManualLoan, (Boolean, String?) -> Unit) -> Unit,
     onDeleteLoan: (String) -> Unit,
-    onUpsertAsset: (TangibleAsset) -> Unit,
+    onUpsertAsset: (TangibleAsset, (String?) -> Unit) -> Unit,
     onDeleteAsset: (String) -> Unit,
     /** Wechselt den Depot-Scope; null = alle Konten (CodeRabbit #3458 review). */
     onScope: (String?) -> Unit = {},
     /** Meldet das sichtbare Depot-Zeitfenster; null = Karte nicht sichtbar (kein Kern-Abruf). */
     onDepotHistoryDays: (Int?) -> Unit = {},
+    onOpenAssetHistory: (TangibleAsset) -> Unit = {},
+    onCloseAssetHistory: () -> Unit = {},
     onLoadCrypto: () -> Unit = {},
     onRefreshCrypto: () -> Unit = {},
     onSaveCrypto: (CryptoPositionRow?, String, Double, Double?) -> Unit = { _, _, _, _ -> },
     onDeleteCrypto: (CryptoPositionRow) -> Unit = {},
+    /** 4.7: user-initiated refresh of missing metal/asset prices. */
+    onRefreshAssetPrices: () -> Unit = {},
+    /** 4.7: selected single depot whose detail lists should be loaded; null = none. */
+    onDepotDetailsAccount: (String?) -> Unit = {},
+    onDepotSavingsMonths: (Int) -> Unit = {},
+    onOpenHoldingClassification: (Holding) -> Unit = {},
+    onSaveHoldingClassification: (String?, String?) -> Unit = { _, _ -> },
+    onCloseHoldingClassification: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var tab by rememberSaveable { mutableStateOf(0) }
-    val titles = listOf("Depot", "Kredite & Darlehen", "Sachwerte")
+    val titles = listOf("Alles", "Cash", "Wertpapiere", "Sachwerte", "Kredite")
     Column(modifier.fillMaxWidth()) {
-        TabRow(selectedTabIndex = tab) {
+        ScrollableTabRow(selectedTabIndex = tab, edgePadding = 0.dp) {
             titles.forEachIndexed { i, t ->
                 Tab(selected = tab == i, onClick = { tab = i }, text = { Text(t, maxLines = 1, overflow = TextOverflow.Ellipsis) })
             }
         }
         when (tab) {
-            0 -> DepotTab(state, onScope, onDepotHistoryDays)
-            1 -> LoansTab(state, onUpsertLoan, onDeleteLoan)
-            else -> AssetsTab(state, onUpsertAsset, onDeleteAsset, onLoadCrypto, onRefreshCrypto, onSaveCrypto, onDeleteCrypto)
+            0 -> AllesTab(state, onDepotHistoryDays)
+            1 -> CashTab(state)
+            2 -> DepotTab(state, onScope, onDepotHistoryDays, onRefreshAssetPrices, onDepotDetailsAccount, onDepotSavingsMonths, onOpenHoldingClassification)
+            3 -> AssetsTab(state, onUpsertAsset, onDeleteAsset, onLoadCrypto, onRefreshCrypto, onSaveCrypto, onDeleteCrypto, onOpenAssetHistory)
+            else -> LoansTab(state, onUpsertLoan, onDeleteLoan)
         }
+    }
+    if (state.assetHistoryItemId != null) {
+        AssetHistoryDialog(state, onCloseAssetHistory)
+    }
+    if (state.classificationHoldingId != null && state.classificationKey != null) {
+        HoldingClassificationDialog(
+            state,
+            onSave = onSaveHoldingClassification,
+            onDismiss = onCloseHoldingClassification,
+        )
     }
 }
 
 // ---------------------------------------------------------------- Depot
 
+
 @Composable
-private fun DepotTab(
+private fun AllesTab(
     state: AppUiState,
-    onScope: (String?) -> Unit = {},
-    onDepotHistoryDays: (Int?) -> Unit = {},
+    onDepotHistoryDays: (Int?) -> Unit,
 ) {
     val m = state.privacyMode
     var range by rememberSaveable { mutableStateOf(2) }
     val days = DepotRanges[range].second
     LaunchedEffect(days, state.vaultSession) { onDepotHistoryDays(days) }
     DisposableEffect(Unit) { onDispose { onDepotHistoryDays(null) } }
+    val wealth = remember(state.data) { wealthBreakdown(state) }
+    LazyColumn(
+        Modifier.fillMaxWidth(),
+        contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        item { WealthOverview(wealth, m) }
+        item {
+            WealthHistoryCard(
+                points = state.wealthHistory,
+                other = state.wealthHistoryOther,
+                loading = state.wealthHistoryLoading,
+                error = state.wealthHistoryError,
+                masked = m,
+                range = range,
+                onRange = { range = it },
+            )
+        }
+        item {
+            Text(
+                "Einzelne Seiten: Cash, Wertpapiere, Sachwerte und Kredite.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+/** The accounts of the cash page: like the account list without hidden and archived ones. */
+internal fun cashAccounts(accounts: List<Account>): List<Account> {
+    val cashKinds = setOf(
+        AccountKind.Giro, AccountKind.Savings, AccountKind.TimeDeposit,
+        AccountKind.BuildingSavings, AccountKind.Wallet, AccountKind.Cash, AccountKind.Order,
+    )
+    return accounts.filter { it.kind in cashKinds && !it.hidden && !it.archived }
+}
+
+@Composable
+private fun CashTab(state: AppUiState) {
+    val m = state.privacyMode
+    val accounts = cashAccounts(state.data.accounts)
+    LazyColumn(
+        Modifier.fillMaxWidth(),
+        contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        item {
+            Text("Cash-Konten", style = MaterialTheme.typography.titleMedium)
+        }
+        if (accounts.isEmpty()) {
+            item {
+                Text(
+                    "Keine Cash-Konten vorhanden.",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        items(accounts, key = { it.id }) { account ->
+            Card(Modifier.fillMaxWidth()) {
+                Row(
+                    Modifier.padding(12.dp).fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            if (m) MASK else account.name,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            accountKindLabel(account.kind),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Text(
+                        money(account.balanceCents, account.currency, masked = m),
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DepotTab(
+    state: AppUiState,
+    onScope: (String?) -> Unit = {},
+    onDepotHistoryDays: (Int?) -> Unit = {},
+    onRefreshAssetPrices: () -> Unit = {},
+    onDepotDetailsAccount: (String?) -> Unit = {},
+    onDepotSavingsMonths: (Int) -> Unit = {},
+    onOpenClassification: (Holding) -> Unit = {},
+) {
+    val m = state.privacyMode
+    var range by rememberSaveable { mutableStateOf(2) }
+    val days = DepotRanges[range].second
+    LaunchedEffect(days, state.vaultSession) { onDepotHistoryDays(days) }
+    DisposableEffect(Unit) { onDispose { onDepotHistoryDays(null) } }
+    val detailAccountId = state.selectedAccountId?.takeIf { id ->
+        state.data.accounts.any { it.id == id && it.kind == AccountKind.Depot }
+    }
+    LaunchedEffect(detailAccountId, state.vaultSession, state.analyticsEpoch) { onDepotDetailsAccount(detailAccountId) }
+    DisposableEffect(Unit) { onDispose { onDepotDetailsAccount(null) } }
     val wealth = remember(state.data) { wealthBreakdown(state) }
     val holdings = state.data.holdings.filter { it.accountId in state.scopedAccountIds }
     val value = holdings.sumOf { it.valueCents }
@@ -148,7 +291,24 @@ private fun DepotTab(
                 TextButton(onClick = { onScope(null) }) { Text("Alle Depots") }
                 state.data.accounts.filter { it.kind == AccountKind.Depot }.forEach { acc ->
                     TextButton(onClick = { onScope(acc.id) }) {
-                        Text(if (acc.id == state.selectedAccountId) "✓ ${acc.name}" else acc.name)
+                        val name = if (m) MASK else acc.name
+                        Text(if (acc.id == state.selectedAccountId) "✓ $name" else name)
+                    }
+                }
+            }
+        }
+        item {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (state.vaultState == de.girocrab.app.model.VaultState.Own) {
+                    TextButton(
+                        onClick = onRefreshAssetPrices,
+                        enabled = !state.assetPriceRefreshing,
+                    ) {
+                        Text(if (state.assetPriceRefreshing) "Kurse werden geladen …" else "Metallkurse aktualisieren")
                     }
                 }
             }
@@ -175,7 +335,206 @@ private fun DepotTab(
         if (holdings.isEmpty()) {
             item { Text("Keine Positionen.", color = MaterialTheme.colorScheme.onSurfaceVariant) }
         }
-        items(holdings.sortedByDescending { it.valueCents }, key = { it.id }) { HoldingRow(it, m) }
+        items(holdings.sortedByDescending { it.valueCents }, key = { it.id }) { HoldingRow(it, m, onOpenClassification) }
+        val detailCurrency = state.data.accounts
+            .firstOrNull { it.id == detailAccountId }?.currency ?: "EUR"
+        if (detailAccountId != null && state.depotDetailsAccountId == detailAccountId &&
+            state.vaultState == de.girocrab.app.model.VaultState.Own) {
+            item {
+                Text("Wertpapieraktivitäten", style = MaterialTheme.typography.titleMedium)
+            }
+            when {
+                state.depotDetailsLoading -> item { Text("Depot-Details werden geladen …") }
+                state.depotDetailsError != null -> item {
+                    Text(state.depotDetailsError, color = MaterialTheme.colorScheme.error)
+                }
+                state.depotSecurityTransactions.isEmpty() -> item {
+                    Text("Keine Wertpapieraktivitäten.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                else -> items(
+                    state.depotSecurityTransactions.take(50),
+                    key = { "st-${it.id}" },
+                ) { tx ->
+                    Card(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text(tx.name, Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
+                                Text(money(tx.valueCents, tx.currency, m), fontWeight = FontWeight.SemiBold)
+                            }
+                            Text(
+                                "${tx.date} · ${tx.direction} · ${if (m) MASK else qtyText(tx.quantity)} Stk.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+            val sold = state.depotValuePositions
+                .filter { !it.held && !it.name.contains("Liquidität", ignoreCase = true) }
+                .sortedByDescending { it.lastDate }
+            if (sold.isNotEmpty()) {
+                item { Text("Nicht gehaltene Positionen", style = MaterialTheme.typography.titleMedium) }
+                items(sold, key = { "vp-${it.id}" }) { p ->
+                    Card(Modifier.fillMaxWidth()) {
+                        Row(
+                            Modifier.padding(12.dp).fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(p.name, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    "${p.firstDate} bis ${p.lastDate}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Text(money(p.lastValueCents, p.currency, m))
+                        }
+                    }
+                }
+            }
+            item {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text("Sparpläne (${state.depotSavingsMonths} Monate)", style = MaterialTheme.typography.titleMedium)
+                    TextButton(
+                        onClick = {
+                            val next = when (state.depotSavingsMonths) {
+                                3 -> 12
+                                12 -> 36
+                                36 -> 60
+                                else -> 3
+                            }
+                            onDepotSavingsMonths(next)
+                        },
+                    ) { Text("Zeitraum") }
+                }
+            }
+            if (state.depotSavingsPlans.isEmpty()) {
+                if (!state.depotDetailsLoading && state.depotDetailsError == null) {
+                    item {
+                        Text("Keine Sparpläne erkannt.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            } else {
+                items(state.depotSavingsPlans, key = { "sp-${it.id}" }) { plan ->
+                    Card(Modifier.fillMaxWidth()) {
+                        Row(
+                            Modifier.padding(12.dp).fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(plan.merchant, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    "${if (plan.active) "aktiv" else "beendet"} · zuletzt ${plan.lastDate}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Column(horizontalAlignment = Alignment.End) {
+                                Text("${money(plan.monthlyCents, detailCurrency, masked = m)} / Monat")
+                                Text(
+                                    "insgesamt ${money(plan.totalInvestedCents, detailCurrency, masked = m)}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+@Composable
+internal fun WealthHistoryCard(
+    points: List<WealthHistoryPointRow>,
+    other: List<CurrencyWealthHistoryRow>,
+    loading: Boolean,
+    error: String?,
+    masked: Boolean,
+    range: Int,
+    onRange: (Int) -> Unit,
+) {
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Gesamtverlauf", style = MaterialTheme.typography.titleMedium)
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                DepotRanges.forEachIndexed { index, (label, _) ->
+                    TextButton(onClick = { onRange(index) }) {
+                        Text(
+                            label,
+                            fontWeight = if (index == range) FontWeight.Bold else FontWeight.Normal,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+            val otherText = other.mapNotNull { series ->
+                val cents = series.points.lastOrNull()?.netCents ?: return@mapNotNull null
+                if (cents == 0L) null else money(cents, series.currency, masked = masked)
+            }
+            // Scheitert nur ein Teil (Fremdwährungen), bleibt der geladene Verlauf neben der Meldung stehen.
+            if (error != null) {
+                Text(error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            }
+            when {
+                loading -> Text("Gesamtverlauf wird geladen …", style = MaterialTheme.typography.bodySmall)
+                points.isEmpty() && otherText.isEmpty() -> if (error == null) Text(
+                    "Kein Gesamtverlauf verfügbar.",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                points.isEmpty() -> Text(
+                    "Zusätzlich: ${otherText.joinToString(" · ")}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                else -> {
+                    val last = points.last().netCents
+                    // Betrag und Kurve ohne Prozentzahl: ein neu erfasstes Depot oder ein eingetragener
+                    // Sachwert hebt den Verlauf an und sähe sonst wie ein Gewinn aus.
+                    Text(money(last, masked = masked), style = MaterialTheme.typography.titleLarge)
+                    if (!masked && otherText.isNotEmpty()) {
+                        Text(
+                            "Zusätzlich: ${otherText.joinToString(" · ")}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    if (!masked) {
+                        val line = LocalGiroColors.current.positive
+                        Canvas(Modifier.fillMaxWidth().height(120.dp)) {
+                            val values = points.map { it.netCents }
+                            val min = values.minOrNull() ?: 0L
+                            val max = values.maxOrNull() ?: 0L
+                            val span = (max - min).coerceAtLeast(1L)
+                            val step = if (values.size > 1) size.width / (values.size - 1) else 0f
+                            values.forEachIndexed { i, value ->
+                                val x = i * step
+                                val y = size.height - ((value - min).toFloat() / span) * size.height
+                                if (i > 0) {
+                                    val prev = values[i - 1]
+                                    val px = (i - 1) * step
+                                    val py = size.height - ((prev - min).toFloat() / span) * size.height
+                                    drawLine(line, Offset(px, py), Offset(x, y), strokeWidth = 2f)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -190,11 +549,11 @@ private fun Kpi(title: String, value: String, modifier: Modifier = Modifier, val
 }
 
 @Composable
-private fun HoldingRow(h: Holding, masked: Boolean) {
+private fun HoldingRow(h: Holding, masked: Boolean, onOpenClassification: (Holding) -> Unit = {}) {
     val colors = LocalGiroColors.current
     val color = if (h.gainCents >= 0) colors.positive else colors.negative
     val ids = listOf(h.isin, h.wkn).filter { it.isNotBlank() }.joinToString(" · ")
-    Card(Modifier.fillMaxWidth()) {
+    Card(Modifier.fillMaxWidth().clickable { onOpenClassification(h) }) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text(h.name, Modifier.weight(1f), fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -224,35 +583,120 @@ private fun HoldingRow(h: Holding, masked: Boolean) {
     }
 }
 
+private val assetClassOptions = listOf(
+    "AUTO" to "Automatisch",
+    "EQUITY" to "Aktien",
+    "BOND" to "Anleihen",
+    "REAL_ESTATE" to "Immobilien",
+    "COMMODITY" to "Rohstoffe",
+    "CRYPTO" to "Krypto",
+    "CASH" to "Cash",
+    "MULTI_ASSET" to "Mischfonds",
+    "OTHER" to "Sonstiges",
+)
+
+private val instrumentOptions = listOf(
+    "AUTO" to "Automatisch",
+    "SINGLE_SECURITY" to "Einzelwert",
+    "ETF" to "ETF",
+    "FUND" to "Fonds",
+    "ETC_ETN" to "ETC/ETN",
+    "DERIVATIVE" to "Derivat",
+    "DIRECT_HOLDING" to "Direktbestand",
+    "OTHER" to "Sonstiges",
+)
+
+@Composable
+private fun ChoiceRow(
+    label: String,
+    value: String,
+    options: List<Pair<String, String>>,
+    onPick: (String) -> Unit,
+) {
+    var open by remember { mutableStateOf(false) }
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(label, style = MaterialTheme.typography.labelMedium)
+        Box {
+            OutlinedButton(onClick = { open = true }) {
+                Text(options.firstOrNull { it.first == value }?.second ?: value)
+            }
+            DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+                options.forEach { (key, title) ->
+                    DropdownMenuItem(
+                        text = { Text(title) },
+                        onClick = {
+                            open = false
+                            onPick(key)
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HoldingClassificationDialog(
+    state: AppUiState,
+    onSave: (String?, String?) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val initialClass = state.classificationAssetClass
+    val initialInstrument = state.classificationInstrument
+    val initialClassChoice = state.classificationAssetClassOverride ?: "AUTO"
+    val initialInstrumentChoice = state.classificationInstrumentOverride ?: "AUTO"
+    var assetClass by rememberSaveable(state.classificationKey) { mutableStateOf(initialClassChoice) }
+    var instrument by rememberSaveable(state.classificationKey) { mutableStateOf(initialInstrumentChoice) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Klassifikation übersteuern") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "Kern: Anlageklasse ${initialClass.ifBlank { "unbekannt" }}, Instrument ${initialInstrument.ifBlank { "unbekannt" }}. „Automatisch“ entfernt die eigene Übersteuerung.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                ChoiceRow("Anlageklasse", assetClass, assetClassOptions) { assetClass = it }
+                ChoiceRow("Instrument", instrument, instrumentOptions) { instrument = it }
+                state.classificationError?.takeIf { it.isNotBlank() }?.let {
+                    Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    onSave(
+                        assetClass.takeIf { it != "AUTO" },
+                        instrument.takeIf { it != "AUTO" },
+                    )
+                },
+            ) { Text("Speichern") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Abbrechen") } },
+    )
+}
+
 // ---------------------------------------------------------------- Loans
 
 @Composable
-private fun LoansTab(state: AppUiState, onUpsert: (ManualLoan) -> Unit, onDelete: (String) -> Unit) {
+private fun LoansTab(state: AppUiState, onUpsert: (ManualLoan, (Boolean, String?) -> Unit) -> Unit, onDelete: (String) -> Unit) {
     val m = state.privacyMode
     var editing by remember { mutableStateOf<ManualLoan?>(null) }
     var creating by remember { mutableStateOf(false) }
+    var editorError by remember { mutableStateOf<String?>(null) }
     val loans = state.data.loans
     ListWithAdd(
         total = "Restschuld gesamt: ${money(-loans.sumOf { it.remainingCents }, masked = m)}",
         empty = loans.isEmpty(),
         emptyText = "Keine Kredite oder Darlehen.",
         addLabel = "Kredit anlegen",
-        onAdd = { creating = true },
-        showAdd = state.demoActive,
+        onAdd = { creating = true; editing = null; editorError = null },
+        showAdd = !m,
     ) {
-        // Nur der Demo-Tresor pflegt Kredite lokal; ein eigener Tresor zeigt die Werte des Kerns.
-        if (!state.demoActive) {
-            item {
-                Text(
-                    "Kredite lassen sich auf Android derzeit nur ansehen. Restschuld, Stichtag und Zinssatz pflegen Sie im Desktop-Client.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        }
         items(loans, key = { it.accountId }) { l ->
-            val card = if (state.demoActive) Modifier.clickable { editing = l } else Modifier
-            Card(Modifier.fillMaxWidth().then(card)) {
+            Card(Modifier.fillMaxWidth().clickable(enabled = !m) { editing = l; creating = false; editorError = null }) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         Text(l.name, Modifier.weight(1f), fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -289,12 +733,29 @@ private fun LoansTab(state: AppUiState, onUpsert: (ManualLoan) -> Unit, onDelete
             }
         }
     }
-    if (state.demoActive && (creating || editing != null)) {
+    var saving by remember { mutableStateOf(false) }
+    if (!m && (creating || editing != null)) {
         LoanEditorDialog(
             initial = editing,
-            onDismiss = { creating = false; editing = null },
-            onSave = { onUpsert(it); creating = false; editing = null },
-            onDelete = editing?.let { e -> { onDelete(e.accountId); editing = null } },
+            saving = saving,
+            serverError = editorError,
+            onDraftChanged = { editorError = null },
+            onDismiss = { if (!saving) { creating = false; editing = null; editorError = null } },
+            onSave = { loan ->
+                saving = true
+                editorError = null
+                onUpsert(loan) { ok, message ->
+                    saving = false
+                    if (ok || state.vaultState != VaultState.Own) {
+                        creating = false
+                        editing = null
+                        editorError = null
+                    } else {
+                        editorError = message ?: "Darlehen konnte nicht gespeichert werden."
+                    }
+                }
+            },
+            onDelete = editing?.let { e -> { onDelete(e.accountId); editing = null; editorError = null } },
         )
     }
 }
@@ -359,26 +820,35 @@ internal fun editedLoan(
 }
 
 /**
- * Demo editor. A real loan is a core account with a Stand, so writing one needs the core's
- * `createManualLoan`/`updateManualLoan` — Stufe 2 (#1430). Until then the fields here only fill
- * the demo snapshot, where no core knows better.
+ * Loan editor. A real loan is a core account with a Stand; [AppViewModel.upsertLoan] writes it
+ * through `createManualLoan`/`updateManualLoan`. The demo snapshot keeps its local record.
  */
 @Composable
 private fun LoanEditorDialog(
     initial: ManualLoan?,
+    saving: Boolean = false,
+    serverError: String? = null,
+    onDraftChanged: () -> Unit = {},
     onDismiss: () -> Unit,
     onSave: (ManualLoan) -> Unit,
     onDelete: (() -> Unit)?,
 ) {
+    var confirmDelete by remember { mutableStateOf(false) }
     var name by remember { mutableStateOf(initial?.name ?: "") }
-    var principal by remember { mutableStateOf(initial?.originalCents?.let { plainCents(it) } ?: "") }
-    var balance by remember { mutableStateOf(initial?.let { plainCents(it.anchorBalanceCents) } ?: "") }
-    var rate by remember { mutableStateOf(initial?.interestRatePpm?.let { String.format(Locale.GERMANY, "%.2f", it / 10_000.0) } ?: "") }
+    var principal by remember { mutableStateOf(initial?.originalCents?.let { centsInput(it) } ?: "") }
+    var balance by remember { mutableStateOf(initial?.let { centsInput(it.anchorBalanceCents) } ?: "") }
+    val initialRateText = remember(initial) {
+        initial?.interestRatePpm?.let { String.format(Locale.GERMANY, "%.2f", it / 10_000.0) } ?: ""
+    }
+    var rate by remember { mutableStateOf(initialRateText) }
     var stand by remember { mutableStateOf((initial?.anchorDate ?: LocalDate.now()).toString()) }
 
-    val principalC = if (principal.isBlank()) null else parsePortfolioCents(principal)
-    val balanceC = parsePortfolioCents(balance)
-    val ratePct = if (rate.isBlank()) 0.0 else parseDecimal(rate)
+    // A rejection from the core belongs to the draft that was sent, not to the corrected one.
+    LaunchedEffect(name, principal, balance, rate, stand) { onDraftChanged() }
+
+    val principalC = if (principal.isBlank()) null else parseBalanceCents(principal)
+    val balanceC = parseBalanceCents(balance)
+    val ratePct = if (rate.isBlank()) 0.0 else parseRatePct(rate)
     val standD = parseDate(stand)
     val error = when {
         name.isBlank() -> "Bitte einen Namen angeben."
@@ -396,21 +866,24 @@ private fun LoanEditorDialog(
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     "Für Kredite ohne eigenes Konto bei der Bank, z. B. einen Autokredit. Die Restschuld gilt " +
-                        "zum Stichtag; Raten danach zieht der Kern ab.",
+                        "zum Stichtag; Raten nach dem Stichtag werden abgezogen.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                Field("Name", name, { name = it }, "z. B. Autokredit", KeyboardType.Text)
-                Field("Ursprünglicher Kreditbetrag (€)", principal, { principal = it })
-                Field("Restschuld am Stichtag (€)", balance, { balance = it })
-                Field("Sollzins p. a. in %", rate, { rate = it }, "z. B. 4,99")
-                Field("Stichtag (JJJJ-MM-TT)", stand, { stand = it }, keyboard = KeyboardType.Text)
+                Field("Name", name, { name = it }, "z. B. Autokredit", KeyboardType.Text, enabled = !saving)
+                Field("Ursprünglicher Kreditbetrag (€)", principal, { principal = it }, enabled = !saving)
+                Field("Restschuld am Stichtag (€)", balance, { balance = it }, enabled = !saving)
+                Field("Sollzins p. a. in %", rate, { rate = it }, "z. B. 4,99", enabled = !saving)
+                Field("Stichtag (JJJJ-MM-TT)", stand, { stand = it }, keyboard = KeyboardType.Text, enabled = !saving)
                 error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                serverError?.takeIf { it != error }?.let {
+                    Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
             }
         },
         confirmButton = {
             TextButton(
-                enabled = error == null,
+                enabled = error == null && !saving,
                 onClick = {
                     onSave(
                         editedLoan(
@@ -419,7 +892,10 @@ private fun LoanEditorDialog(
                             originalCents = principalC,
                             anchorDate = standD!!,
                             anchorBalanceCents = balanceC!!,
-                            interestRatePpm = ratePct!!.let { if (it > 0) Math.round(it * 10_000) else null },
+                            // Unverändert angezeigter Zinssatz behält die gespeicherte Präzision;
+                            // nur eine echte Eingabe wird aus dem zweistelligen Feld berechnet.
+                            interestRatePpm = if (rate.trim() == initialRateText) initial?.interestRatePpm
+                            else ratePct!!.let { if (it > 0) Math.round(it * 10_000) else null },
                         ),
                     )
                 },
@@ -428,7 +904,30 @@ private fun LoanEditorDialog(
         dismissButton = {
             Row {
                 onDelete?.let { d ->
-                    IconButton(onClick = d) { Icon(Icons.Filled.Delete, contentDescription = "Löschen", tint = MaterialTheme.colorScheme.error) }
+                    IconButton(
+                        onClick = { confirmDelete = true },
+                        enabled = !saving,
+                    ) {
+                        Icon(Icons.Filled.Delete, contentDescription = "Löschen", tint = MaterialTheme.colorScheme.error)
+                    }
+                    if (confirmDelete) {
+                        AlertDialog(
+                            onDismissRequest = { if (!saving) confirmDelete = false },
+                            title = { Text("Kredit löschen?") },
+                            text = {
+                                Text("„${initial?.name.orEmpty()}“ wird archiviert und gelöscht. Das lässt sich nicht rückgängig machen.")
+                            },
+                            confirmButton = {
+                                TextButton(
+                                    enabled = !saving,
+                                    onClick = { confirmDelete = false; d() },
+                                ) { Text("Löschen") }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { confirmDelete = false }) { Text("Abbrechen") }
+                            },
+                        )
+                    }
                 }
                 TextButton(onClick = onDismiss) { Text("Abbrechen") }
             }
@@ -441,43 +940,62 @@ private fun LoanEditorDialog(
 @Composable
 private fun AssetsTab(
     state: AppUiState,
-    onUpsert: (TangibleAsset) -> Unit,
+    onUpsert: (TangibleAsset, (String?) -> Unit) -> Unit,
     onDelete: (String) -> Unit,
     onLoadCrypto: () -> Unit,
     onRefreshCrypto: () -> Unit,
     onSaveCrypto: (CryptoPositionRow?, String, Double, Double?) -> Unit,
     onDeleteCrypto: (CryptoPositionRow) -> Unit,
+    onOpenHistory: (TangibleAsset) -> Unit,
 ) {
     val m = state.privacyMode
     var editing by remember { mutableStateOf<TangibleAsset?>(null) }
     var creating by remember { mutableStateOf(false) }
+    var saving by remember { mutableStateOf(false) }
+    var saveError by remember { mutableStateOf<String?>(null) }
     var cryptoEditing by remember { mutableStateOf<CryptoPositionRow?>(null) }
     var cryptoCreating by remember { mutableStateOf(false) }
     LaunchedEffect(state.vaultState, state.vaultSession) {
         if (state.vaultState == de.girocrab.app.model.VaultState.Own) onLoadCrypto()
     }
     val assets = state.data.assets
-    // Nur der Demo-Tresor ändert Sachwerte lokal; ein eigener Tresor hat keinen Schreibpfad im Kern.
-    val editable = state.demoActive
+    val editable = state.vaultState == de.girocrab.app.model.VaultState.Own || state.demoActive
+    val editorAllowed = editable && !m
+    val canEditAsset: (TangibleAsset) -> Boolean = { a ->
+        state.demoActive || (state.vaultState == de.girocrab.app.model.VaultState.Own && a.priceSource == "manual")
+    }
+    LaunchedEffect(m) {
+        if (m) {
+            creating = false
+            editing = null
+            saveError = null
+        }
+    }
     ListWithAdd(
         total = "Sachwerte gesamt: ${money(assets.sumOf { it.valueCents }, masked = m)}",
         empty = assets.isEmpty(),
         emptyText = "Keine Sachwerte.",
         addLabel = "Sachwert anlegen",
-        onAdd = { creating = true },
-        showAdd = editable,
+        onAdd = { saveError = null; creating = true },
+        showAdd = editorAllowed,
     ) {
-        if (!editable) {
+        if (state.vaultState == de.girocrab.app.model.VaultState.Own) {
             item {
                 Text(
-                    "Sachwerte lassen sich auf Android derzeit nur ansehen. Anlegen und Ändern pflegen Sie im Desktop-Client.",
+                    "Automatisch bepreiste Sachwerte werden im Desktop-Client bearbeitet; manuelle Sachwerte lassen sich hier anlegen und ändern.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
         }
         items(assets, key = { it.id }) { a ->
-            Card(Modifier.fillMaxWidth().then(if (editable) Modifier.clickable { editing = a } else Modifier)) {
+            val canEdit = canEditAsset(a) && !m
+            val click = when {
+                canEdit -> Modifier.clickable { saveError = null; editing = a }
+                state.vaultState == de.girocrab.app.model.VaultState.Own && !m -> Modifier.clickable { onOpenHistory(a) }
+                else -> Modifier
+            }
+            Card(Modifier.fillMaxWidth().then(click)) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         Text(a.name, Modifier.weight(1f), fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -490,6 +1008,11 @@ private fun AssetsTab(
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    if (canEdit && state.vaultState == de.girocrab.app.model.VaultState.Own && !m) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                            TextButton(onClick = { onOpenHistory(a) }) { Text("Verlauf") }
+                        }
+                    }
                 }
             }
         }
@@ -546,11 +1069,25 @@ private fun AssetsTab(
         }
     }
     }
-    if (editable && (creating || editing != null)) {
+    if (editorAllowed && (creating || editing != null)) {
         AssetEditorDialog(
             initial = editing,
-            onDismiss = { creating = false; editing = null },
-            onSave = { onUpsert(it); creating = false; editing = null },
+            saving = saving,
+            saveError = saveError,
+            onDismiss = { if (!saving) { creating = false; editing = null } },
+            onSave = { asset ->
+                saving = true
+                saveError = null
+                onUpsert(asset) { error ->
+                    saving = false
+                    if (error == null) {
+                        creating = false
+                        editing = null
+                    } else {
+                        saveError = error
+                    }
+                }
+            },
             onDelete = editing?.let { e -> { onDelete(e.id); editing = null } },
         )
     }
@@ -576,6 +1113,8 @@ private fun AssetsTab(
 @Composable
 private fun AssetEditorDialog(
     initial: TangibleAsset?,
+    saving: Boolean,
+    saveError: String?,
     onDismiss: () -> Unit,
     onSave: (TangibleAsset) -> Unit,
     onDelete: (() -> Unit)?,
@@ -584,13 +1123,15 @@ private fun AssetEditorDialog(
     var value by remember { mutableStateOf(initial?.let { plainCents(it.valueCents) } ?: "") }
     var date by remember { mutableStateOf((initial?.acquiredDate ?: LocalDate.now()).toString()) }
     var note by remember { mutableStateOf(initial?.note ?: "") }
+    var confirmDelete by remember { mutableStateOf(false) }
 
-    val valueC = parsePortfolioCents(value)
+    val valueC = parseBalanceCents(value)
     val dateD = parseDate(date)
     val error = when {
         name.isBlank() -> "Bitte einen Namen angeben."
         valueC == null || valueC < 0 -> "Wert ungültig."
         dateD == null -> "Datum im Format JJJJ-MM-TT."
+        dateD.isAfter(LocalDate.now()) -> "Das Datum darf nicht in der Zukunft liegen."
         else -> null
     }
 
@@ -599,20 +1140,35 @@ private fun AssetEditorDialog(
         title = { Text(if (initial == null) "Sachwert anlegen" else "Sachwert bearbeiten") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Field("Name", name, { name = it }, "z. B. Fahrzeug, Immobilie", KeyboardType.Text)
-                Field("Aktueller Wert (€)", value, { value = it })
-                Field("Erwerbsdatum (JJJJ-MM-TT)", date, { date = it }, keyboard = KeyboardType.Text)
-                Field("Notiz", note, { note = it }, keyboard = KeyboardType.Text)
-                error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                Field("Name", name, { name = it }, "z. B. Fahrzeug, Immobilie", KeyboardType.Text, enabled = !saving)
+                // A new asset starts with the value of its purchase date, as on the other platforms.
+                Field(if (initial == null) "Kaufpreis (€)" else "Aktueller Wert (€)", value, { value = it }, enabled = !saving)
+                Field("Erwerbsdatum (JJJJ-MM-TT)", date, { date = it }, keyboard = KeyboardType.Text, enabled = !saving)
+                if (initial == null) {
+                    Text(
+                        "Der Kaufpreis ist der erste Wert im Verlauf. Den heutigen Wert tragen Sie nach dem Anlegen ein: Sachwert antippen.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Field("Notiz", note, { note = it }, keyboard = KeyboardType.Text, enabled = !saving)
+                (error ?: saveError)?.let {
+                    Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
             }
         },
         confirmButton = {
             TextButton(
-                enabled = error == null,
+                enabled = error == null && !saving,
                 onClick = {
                     onSave(
-                        TangibleAsset(
-                            id = initial?.id ?: "a_${System.nanoTime()}",
+                        initial?.copy(
+                            name = name.trim(),
+                            valueCents = valueC!!,
+                            acquiredDate = dateD!!,
+                            note = note.trim(),
+                        ) ?: TangibleAsset(
+                            id = "a_${System.nanoTime()}",
                             name = name.trim(),
                             valueCents = valueC!!,
                             acquiredDate = dateD!!,
@@ -624,13 +1180,22 @@ private fun AssetEditorDialog(
         },
         dismissButton = {
             Row {
-                onDelete?.let { d ->
-                    IconButton(onClick = d) { Icon(Icons.Filled.Delete, contentDescription = "Löschen", tint = MaterialTheme.colorScheme.error) }
+                if (onDelete != null) {
+                    IconButton(onClick = { confirmDelete = true }, enabled = !saving) { Icon(Icons.Filled.Delete, contentDescription = "Löschen", tint = MaterialTheme.colorScheme.error) }
                 }
-                TextButton(onClick = onDismiss) { Text("Abbrechen") }
+                TextButton(onClick = onDismiss, enabled = !saving) { Text("Abbrechen") }
             }
         },
     )
+    if (confirmDelete && onDelete != null) {
+        AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            title = { Text("„${initial?.name.orEmpty()}“ löschen?") },
+            text = { Text("Der Sachwert und sein Verlauf werden entfernt.") },
+            confirmButton = { TextButton(onClick = { confirmDelete = false; onDelete() }) { Text("Löschen") } },
+            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Abbrechen") } },
+        )
+    }
 }
 
 @Composable
@@ -689,6 +1254,42 @@ private fun CryptoEditorDialog(
     )
 }
 
+@Composable
+private fun AssetHistoryDialog(state: AppUiState, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(state.assetHistoryName.ifBlank { "Sachwertverlauf" }) },
+        text = {
+            Column(
+                Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                when {
+                    state.assetHistoryLoading -> Text("Verlauf wird geladen …")
+                    state.assetHistoryError != null -> Text(
+                        state.assetHistoryError,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    state.assetHistoryPoints.isEmpty() -> Text("Keine Wertpunkte vorhanden.")
+                    else -> state.assetHistoryPoints.takeLast(90).reversed().forEach { point ->
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(point.date, style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                money(point.valueCents, masked = state.privacyMode),
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Schließen") } },
+    )
+}
+
 // ---------------------------------------------------------------- Shared
 
 @Composable
@@ -729,6 +1330,7 @@ private fun Field(
     onChange: (String) -> Unit,
     placeholder: String? = null,
     keyboard: KeyboardType = KeyboardType.Decimal,
+    enabled: Boolean = true,
 ) {
     OutlinedTextField(
         value = value,
@@ -736,6 +1338,7 @@ private fun Field(
         label = { Text(label) },
         placeholder = placeholder?.let { { Text(it) } },
         singleLine = true,
+        enabled = enabled,
         keyboardOptions = KeyboardOptions(keyboardType = keyboard),
         modifier = Modifier.fillMaxWidth(),
     )

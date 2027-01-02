@@ -4,7 +4,8 @@
 //! (`updated_ms`) of a mandate wins as a whole; the due date of the last
 //! collection is the later of both sides, so a collection made on one device
 //! is never taken back (a collection does not touch `updated_ms`, so it never
-//! overrides someone else's edit). A deleted mandate leaves a mark in `mandate_deletions`
+//! overrides someone else's edit). A mandate switched off with a collection the newer edit did not know
+//! stays off (`stays_off`). A deleted mandate leaves a mark in `mandate_deletions`
 //! and stays deleted unless it was edited again after that; it then comes back with the
 //! collection the mark remembers, so a used one-off mandate stays used. One entered again after
 //! the deletion (`created_ms`) starts without it. Creditor IDs: the newest value wins (a removed ID is an empty value with a stamp). Two edits after the same
@@ -12,7 +13,7 @@
 //! deletion or removal wins over an edit: a mandate that comes back could be collected again. Unclear collections: see `unclear`.
 
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::error::CoreResult;
 use crate::schema::has_table;
@@ -103,12 +104,86 @@ const CONTENT: &str =
     "json_array(debtor_name, debtor_iban, debtor_bic, signed_date, scheme, one_off,
     default_amount_cents, default_purpose, note, active)";
 
+/// One side of a mandate that both devices have.
+struct Side {
+    active: bool,
+    last_collected: Option<String>,
+    created_ms: i64,
+    updated_ms: i64,
+}
+
+/// The older edit switched the mandate off and knows a later collection than the newer one: that edit was made
+/// without knowing of the last collection (`FNAL`) and must not switch the mandate on again (#4435). Switching it on
+/// on purpose comes after a merge, then both know the collection. A mandate entered after the switch-off is another one.
+fn stays_off(newer: &Side, older: &Side) -> bool {
+    newer.active
+        && !older.active
+        && older.last_collected > newer.last_collected
+        && newer.created_ms <= older.updated_ms
+}
+
 /// The later of two optional ISO dates.
 fn later(a: Option<String>, b: Option<String>) -> Option<String> {
     match (a, b) {
         (Some(a), Some(b)) => Some(a.max(b)),
         (a, b) => a.or(b),
     }
+}
+
+/// Vault merge: carries the account-level fallback lock (`collection.uncertain`) written when
+/// the core could not store a mandate's `unclear_due` marker. The app stores local account row
+/// IDs there, so the other side's IDs go through `acc_map`; copying them unchanged could lock
+/// an unrelated account on this device. Locks are unioned, never silently cleared by a merge.
+pub(crate) fn merge_collection_uncertain(
+    conn: &Connection,
+    acc_map: &HashMap<i64, i64>,
+) -> CoreResult<()> {
+    let read = |schema: &str| -> CoreResult<HashSet<i64>> {
+        let value: Option<String> = conn
+            .query_row(
+                &format!("SELECT value FROM {schema}.settings WHERE key = 'collection.uncertain'"),
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(value
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|id| id.trim().parse::<i64>().ok())
+            .filter(|id| *id > 0)
+            .collect())
+    };
+    let mut ids = read("main")?;
+    let before = ids.len();
+    for theirs in read("other")? {
+        if let Some(&local) = acc_map.get(&theirs) {
+            ids.insert(local);
+        }
+    }
+    if ids.len() == before && before == 0 {
+        return Ok(());
+    }
+    if ids.is_empty() {
+        conn.execute(
+            "DELETE FROM main.settings WHERE key = 'collection.uncertain'",
+            [],
+        )?;
+    } else {
+        let mut ids: Vec<i64> = ids.into_iter().collect();
+        ids.sort_unstable();
+        let value = ids
+            .into_iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        conn.execute(
+            "INSERT INTO main.settings(key, value) VALUES ('collection.uncertain', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value
+             WHERE main.settings.value <> excluded.value",
+            [value],
+        )?;
+    }
+    Ok(())
 }
 
 /// Vault merge: takes over mandates, deletion marks and creditor IDs of the
@@ -162,17 +237,17 @@ pub(crate) fn merge_attached(conn: &Connection, acc_map: &HashMap<i64, i64>) -> 
         let Some(&local) = acc_map.get(&acc) else {
             continue;
         };
-        let mine: Option<(i64, i64, Option<String>)> = conn
+        let mine: Option<(i64, i64, i64, Option<String>)> = conn
             .query_row(
-                "SELECT updated_ms, created_ms, last_collected FROM mandates
+                "SELECT id, updated_ms, created_ms, last_collected FROM mandates
                  WHERE account_id = ?1 AND reference = ?2",
                 params![local, reference],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
         match mine {
             // edited after the other side deleted it: the edit wins, its collection stays known
-            Some((updated, created, last)) if updated > ms => {
+            Some((_, updated, created, last)) if updated > ms => {
                 if let Some((date, until)) = collected
                     && created < until
                 {
@@ -183,7 +258,8 @@ pub(crate) fn merge_attached(conn: &Connection, acc_map: &HashMap<i64, i64>) -> 
                     )?;
                 }
             }
-            Some((_, _, last)) => {
+            Some((id, _, _, last)) => {
+                super::unclear::keep_of(conn, id, local, &reference, ms)?;
                 conn.execute(
                     "DELETE FROM mandates WHERE account_id = ?1 AND reference = ?2",
                     params![local, reference],
@@ -211,14 +287,28 @@ pub(crate) fn merge_attached(conn: &Connection, acc_map: &HashMap<i64, i64>) -> 
                 r.last_collected = later(r.last_collected, Some(date));
             }
         }
-        let mine: Option<(i64, (i64, String), Option<String>)> = conn
+        let theirs = Side {
+            active: r.active != 0,
+            last_collected: r.last_collected.clone(),
+            created_ms: r.created_ms,
+            updated_ms: r.updated_ms,
+        };
+        let mine: Option<(i64, String, Side)> = conn
             .query_row(
                 &format!(
-                    "SELECT id, updated_ms, last_collected, {CONTENT} FROM mandates
+                    "SELECT id, {CONTENT}, active, last_collected, created_ms, updated_ms FROM mandates
                      WHERE account_id = ?1 AND reference = ?2"
                 ),
                 params![local, r.reference],
-                |q| Ok((q.get(0)?, (q.get(1)?, q.get(3)?), q.get(2)?)),
+                |q| {
+                    let side = Side {
+                        active: q.get(2)?,
+                        last_collected: q.get(3)?,
+                        created_ms: q.get(4)?,
+                        updated_ms: q.get(5)?,
+                    };
+                    Ok((q.get(0)?, q.get(1)?, side))
+                },
             )
             .optional()?;
         match mine {
@@ -248,9 +338,12 @@ pub(crate) fn merge_attached(conn: &Connection, acc_map: &HashMap<i64, i64>) -> 
                 )?;
                 unmark_deleted(conn, local, &r.reference)?;
             }
-            Some((id, mine, last)) => {
-                let last = later(last, r.last_collected.clone());
-                if (r.updated_ms, r.content) > mine {
+            Some((id, content, mine)) => {
+                let last = later(mine.last_collected.clone(), r.last_collected);
+                if (r.updated_ms, r.content) > (mine.updated_ms, content) {
+                    // one above the edit, the same on both devices: a copy of the edit loses to it, also one that
+                    // learned of the collection in another way, and hardly any later edit does
+                    let off = stays_off(&theirs, &mine);
                     conn.execute(
                         "UPDATE mandates SET debtor_name=?2, debtor_iban=?3, debtor_bic=?4,
                             signed_date=?5, scheme=?6, one_off=?7, default_amount_cents=?8,
@@ -267,17 +360,18 @@ pub(crate) fn merge_attached(conn: &Connection, acc_map: &HashMap<i64, i64>) -> 
                             r.default_amount_cents,
                             r.default_purpose,
                             r.note,
-                            r.active,
+                            r.active != 0 && !off,
                             last,
-                            r.updated_ms,
+                            r.updated_ms + i64::from(off),
                             r.created_ms
                         ],
                     )?;
                 } else {
-                    // ours is newer: only a later collection date is taken over
+                    // ours is newer: only a later collection date is taken over, and the end that came with it
                     conn.execute(
-                        "UPDATE mandates SET last_collected = ?2 WHERE id = ?1",
-                        params![id, last],
+                        "UPDATE mandates SET last_collected = ?2, active = active AND NOT ?3,
+                            updated_ms = updated_ms + ?3 WHERE id = ?1",
+                        params![id, last, stays_off(&mine, &theirs)],
                     )?;
                 }
             }
@@ -304,4 +398,37 @@ pub(crate) fn merge_attached(conn: &Connection, acc_map: &HashMap<i64, i64>) -> 
         }
     }
     super::unclear::merge(conn, acc_map)
+}
+#[cfg(test)]
+mod uncertain_merge_tests {
+    use super::*;
+
+    #[test]
+    fn merge_collection_uncertain_counts_no_change_when_value_is_unchanged() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             ATTACH DATABASE ':memory:' AS other;
+             CREATE TABLE other.settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO other.settings(key, value) VALUES ('collection.uncertain', '1');",
+        )
+        .unwrap();
+        let acc_map = HashMap::from([(1i64, 5i64)]);
+        merge_collection_uncertain(&conn, &acc_map).unwrap();
+        let first: String = conn
+            .query_row(
+                "SELECT value FROM main.settings WHERE key = 'collection.uncertain'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!("5", first);
+        let before = conn.total_changes();
+        merge_collection_uncertain(&conn, &acc_map).unwrap();
+        assert_eq!(
+            before,
+            conn.total_changes(),
+            "unchanged lock union must not touch settings"
+        );
+    }
 }

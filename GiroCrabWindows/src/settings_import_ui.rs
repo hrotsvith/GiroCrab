@@ -10,17 +10,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use girocrab_core::export::{BookingCsvRequest, Camt053Request};
+#[cfg(all(windows, not(test)))]
+use girocrab_core::i18n::tr;
 use girocrab_core::importers::moneymoney_db::{
     MoneyMoneyDbImportOptions, MoneyMoneyDbImportProgress, MoneyMoneyImportObserver,
 };
 use girocrab_core::sync_log::{SyncLogEntry, SyncLogFilter};
 use girocrab_core::{BookingFilter, ConnectorKind, SettingEntry, Vault};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use zeroize::Zeroizing;
 
 use crate::announcements::{self, Announcement};
 use crate::nav::ExportScope;
 use crate::settings_import::{self as view, Line};
-use crate::{MainWindow, SettingsImportState, SiRow, german_date, money, privacy_on};
+use crate::{MainWindow, SettingsImportState, SiRow, german_date, money, privacy_on, restore};
 
 type VaultSlot = Arc<Mutex<Option<Arc<Vault>>>>;
 
@@ -49,7 +52,9 @@ struct Ui {
     log: Vec<SyncLogEntry>,
     /// Counts the log loads: only the latest one may fill the dialog.
     log_load: u64,
-    restore_armed: bool,
+    /// A restore that waits for the user's answer (#4049).
+    /// With the password this restore was started with.
+    restore: Option<(restore::Question, Zeroizing<String>)>,
     clear_armed: bool,
     cancel: Option<Arc<AtomicBool>>,
     /// Announcements shown in the Mitteilungen tab (not dismissed).
@@ -62,6 +67,9 @@ thread_local! {
     /// `spawn` jobs still running: `busy` clears only when the last one is done (the menu's
     /// "Einstellungen …" starts the dialog's load and the tab's load together).
     static PENDING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// A restore completed while its vault was locked: show this notice after that
+    /// vault is unlocked. The path prevents it from appearing on another vault.
+    static PENDING_RESTORE_NOTICE: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
 }
 
 fn with_ui<R>(f: impl FnOnce(&mut Ui) -> R) -> R {
@@ -119,6 +127,7 @@ pub fn on_lock(win: &MainWindow) {
     gs.set_db_password(SharedString::new());
     gs.set_backup_password(SharedString::new());
     gs.set_backup_repeat(SharedString::new());
+    gs.set_restore_question(SharedString::new());
     gs.set_setting_value(SharedString::new());
     gs.set_net_refunds(false);
     gs.set_scope_label(SharedString::new());
@@ -140,6 +149,38 @@ fn set_status(win: &MainWindow, text: impl Into<SharedString>) {
     let gs = win.global::<SettingsImportState>();
     gs.set_db_progress_named(SharedString::new());
     gs.set_status(text.into());
+}
+
+fn restored_status(notice: &str) -> String {
+    if notice.is_empty() {
+        "Sicherung wiederhergestellt.".into()
+    } else {
+        format!("Sicherung wiederhergestellt.\n{notice}")
+    }
+}
+
+fn queue_restore_notice(path: String, notice: String) {
+    if !notice.is_empty() {
+        PENDING_RESTORE_NOTICE.with(|p| *p.borrow_mut() = Some((path, notice)));
+    }
+}
+
+/// Shows a notice that could not be shown when its restore finished because the
+/// restored vault was locked meanwhile. Must run after that vault is unlocked.
+pub fn show_pending_restore_notice(win: &MainWindow, vault: &Arc<Vault>) {
+    let notice = PENDING_RESTORE_NOTICE.with(|p| {
+        let mut pending = p.borrow_mut();
+        let matches = pending
+            .as_ref()
+            .is_some_and(|(path, _)| path == &vault.file_path());
+        matches
+            .then(|| pending.take())
+            .flatten()
+            .map(|(_, notice)| notice)
+    });
+    if let Some(notice) = notice {
+        win.set_sync_status(restored_status(&notice).into());
+    }
 }
 
 fn begin_job(win: &MainWindow, busy_text: &'static str) {
@@ -189,6 +230,127 @@ pub(super) fn spawn<T: Send + 'static>(
     });
 }
 
+/// Drops the open question about a restore; nothing is replaced.
+fn forget_restore(win: &slint::Weak<MainWindow>) -> Option<(restore::Question, Zeroizing<String>)> {
+    win.upgrade()?
+        .global::<SettingsImportState>()
+        .set_restore_question(SharedString::new());
+    with_ui(|u| u.restore.take())
+}
+
+/// Runs a restore into `vault`, or shows the question it ends with. `pw` stays with this
+/// restore until it ends: the field can be edited while a question is open.
+fn restore(
+    win: &MainWindow,
+    vault: Arc<Vault>,
+    pw: Zeroizing<String>,
+    work: impl FnOnce(&str) -> Result<Option<restore::Stop>, String> + Send + 'static,
+) {
+    let used = pw.clone();
+    spawn(
+        win,
+        "Sicherung wird eingespielt …",
+        move || work(&used),
+        move |win, stop| {
+            let current = vault_now();
+            if !current.as_ref().is_some_and(|now| Arc::ptr_eq(now, &vault)) {
+                if let Some(restore::Stop::Done { notice }) = stop.as_ref()
+                    && !notice.is_empty()
+                {
+                    // The restore finished after a lock. Show the notice on the same
+                    // vault once it is unlocked again, never on another vault.
+                    if current
+                        .as_ref()
+                        .is_some_and(|now| now.file_path() == vault.file_path())
+                    {
+                        win.set_sync_status(restored_status(notice).into());
+                    } else {
+                        queue_restore_notice(vault.file_path(), notice.clone());
+                    }
+                }
+                return;
+            }
+            let gs = win.global::<SettingsImportState>();
+            match stop {
+                Some(restore::Stop::Question(question)) => {
+                    gs.set_restore_question(question.text.as_str().into());
+                    with_ui(|u| u.restore = Some((question, pw)));
+                }
+                Some(restore::Stop::Legacy {
+                    prompt,
+                    path: backup_path,
+                }) => {
+                    ask_about_keys(win, vault, prompt, backup_path, pw);
+                }
+                Some(restore::Stop::Done { notice }) => {
+                    gs.set_backup_password(SharedString::new());
+                    refresh_main(win, &vault);
+                    set_status(win, restored_status(&notice));
+                }
+                None => {
+                    gs.set_backup_password(SharedString::new());
+                    refresh_main(win, &vault);
+                    set_status(win, restored_status(""));
+                }
+            }
+        },
+    );
+}
+
+/// Asks about the keys of an older backup (GCI-FD-2). The restore counts as running until the
+/// answer: no second one may start meanwhile.
+fn ask_about_keys(
+    win: &MainWindow,
+    vault: Arc<Vault>,
+    prompt: String,
+    path: String,
+    pw: Zeroizing<String>,
+) {
+    begin_job(win, "Sicherung wird eingespielt …");
+    let weak = win.as_weak();
+    std::thread::spawn(move || {
+        let answer = confirm_legacy_rah10(&prompt);
+        let _ = weak.upgrade_in_event_loop(move |win| keys_answered(&win, vault, path, pw, answer));
+    });
+}
+
+/// The answer decides whether legacy keys are adopted; only then does the restore continue.
+fn keys_answered(
+    win: &MainWindow,
+    vault: Arc<Vault>,
+    path: String,
+    pw: Zeroizing<String>,
+    answer: Result<bool, String>,
+) {
+    finish_job(win);
+    // The vault may have been locked (and another opened) while the
+    // prompt was open: a stale answer must not touch the new vault.
+    if !vault_now().is_some_and(|now| Arc::ptr_eq(&now, &vault)) {
+        return;
+    }
+    match answer {
+        Ok(take_keys) => restore_after_keys(win, vault, path, pw, take_keys),
+        Err(e) => {
+            win.global::<SettingsImportState>()
+                .set_backup_password(SharedString::new());
+            set_status(win, e);
+        }
+    }
+}
+
+/// The user answered the question about the keys of an older backup.
+fn restore_after_keys(
+    win: &MainWindow,
+    vault: Arc<Vault>,
+    path: String,
+    pw: Zeroizing<String>,
+    take_keys: bool,
+) {
+    restore(win, vault.clone(), pw, move |pw| {
+        restore::legacy_confirmed(vault, path, pw, take_keys)
+    });
+}
+
 /// Reloads the booking list after a change of the vault's contents.
 fn refresh_main(win: &MainWindow, v: &Arc<Vault>) {
     let sel = Some(win.get_selected() as i64).filter(|s| *s >= 0);
@@ -232,6 +394,34 @@ fn save_file(title: &str, name: &str) -> Option<PathBuf> {
 #[cfg(not(windows))]
 fn save_file(_title: &str, name: &str) -> Option<PathBuf> {
     std::env::var_os("GIROCRAB_EXPORT_DIR").map(|d| PathBuf::from(d).join(name))
+}
+
+/// Asks whether to adopt device-bound RAH-10 keys from a legacy backup (GCI-FD-2).
+/// Only `Yes` confirms adoption; `No` rejects adoption but continues the restore
+/// with the core's default-deny and re-setup notice, matching the other clients.
+/// `Cancel`, also by closing the dialog, aborts.
+#[cfg(all(windows, not(test)))]
+fn confirm_legacy_rah10(prompt: &str) -> Result<bool, String> {
+    match rfd::MessageDialog::new()
+        .set_title(tr("Gerätegebundene RAH-10-Schlüssel übernehmen?"))
+        .set_description(prompt)
+        .set_level(rfd::MessageLevel::Warning)
+        .set_buttons(rfd::MessageButtons::YesNoCancel)
+        .show()
+    {
+        rfd::MessageDialogResult::Yes => Ok(true),
+        rfd::MessageDialogResult::No => Ok(false),
+        rfd::MessageDialogResult::Ok
+        | rfd::MessageDialogResult::Cancel
+        | rfd::MessageDialogResult::Custom(_) => Err("Wiederherstellung abgebrochen.".to_string()),
+    }
+}
+
+/// Off Windows (e.g. CI compiling the bin tests on ubuntu-latest) and in tests there is no
+/// native dialog: keep default-deny and let the restore proceed.
+#[cfg(any(not(windows), test))]
+fn confirm_legacy_rah10(_prompt: &str) -> Result<bool, String> {
+    Ok(false)
 }
 
 fn read_bytes(path: &PathBuf) -> Result<Vec<u8>, String> {
@@ -398,12 +588,9 @@ fn wire_open(win: &MainWindow) {
             return;
         };
         set_status(&win, "");
-        with_ui(|u| {
-            u.restore_armed = false;
-            u.clear_armed = false;
-        });
+        forget_restore(&weak);
+        with_ui(|u| u.clear_armed = false);
         let gs = win.global::<SettingsImportState>();
-        gs.set_restore_armed(false);
         gs.set_clear_armed(false);
         crate::analysis_ui::clear(&win);
         match tab {
@@ -773,8 +960,8 @@ fn request_dialog_load(win: &MainWindow, scope: Option<ExportScope>, initial_tab
     crate::analysis_ui::clear(win);
     gs.set_tab(initial_tab);
     gs.set_open(true);
+    forget_restore(&win.as_weak());
     let generation = with_ui(|u| {
-        u.restore_armed = false;
         u.clear_armed = false;
         u.export_scope.begin_load()
     });
@@ -1048,48 +1235,34 @@ fn wire_backup(win: &MainWindow) {
             return;
         };
         let gs = win.global::<SettingsImportState>();
-        let pw = gs.get_backup_password().to_string();
+        let pw = Zeroizing::new(gs.get_backup_password().to_string());
         if let Err(e) = view::validate_backup_password(&pw, "", false) {
             return set_status(&win, e);
         }
-        // Replacing the vault needs a second click.
-        if !with_ui(|u| std::mem::replace(&mut u.restore_armed, true)) {
-            gs.set_restore_armed(true);
-            return set_status(
-                &win,
-                "Die aktuellen Daten werden ersetzt. Zum Bestätigen noch einmal klicken.",
-            );
+        let path = move || {
+            let path = pick_file(
+                "Sicherung wählen",
+                "GiroCrab-Sicherung",
+                &["girocrab", "db", "sqlite"],
+            )
+            .ok_or("Wiederherstellung abgebrochen.".to_string())?;
+            Ok::<_, String>(path.display().to_string())
+        };
+        restore(&win, v.clone(), pw, move |pw| {
+            restore::start(v, path()?, pw)
+        });
+    });
+
+    let weak = win.as_weak();
+    gs.on_answer_restore(move |replace| {
+        let (Some(win), Some((question, pw))) = (weak.upgrade(), forget_restore(&weak)) else {
+            return;
+        };
+        if replace {
+            restore(&win, question.vault.clone(), pw, move |pw| {
+                restore::confirmed(question, pw)
+            });
         }
-        with_ui(|u| u.restore_armed = false);
-        gs.set_restore_armed(false);
-        let vault = v.clone();
-        spawn(
-            &win,
-            "Sicherung wird eingespielt …",
-            move || {
-                let path = pick_file(
-                    "Sicherung wählen",
-                    "GiroCrab-Sicherung",
-                    &["girocrab", "db", "sqlite"],
-                )
-                .ok_or("Wiederherstellung abgebrochen.".to_string())?;
-                // A restore keeps the device's local scope, but can reassign account IDs.
-                if v.local_api_scope().map_err(|e| e.to_string())?.enabled {
-                    return Err(
-                        "Bitte zuerst unter „Analyse“ den lokalen Zugriff ausschalten.".into(),
-                    );
-                }
-                v.restore_backup(path.display().to_string(), pw)
-                    .map_err(|e| e.to_string())?;
-                Ok("Sicherung wiederhergestellt.".to_string())
-            },
-            move |win, text| {
-                win.global::<SettingsImportState>()
-                    .set_backup_password(SharedString::new());
-                refresh_main(win, &vault);
-                set_status(win, text);
-            },
-        );
     });
 }
 
@@ -1839,6 +2012,82 @@ pub(super) mod tests {
         assert_eq!(gs.get_log().row_count(), 0);
         assert_eq!(gs.get_log_masked().row_count(), 0);
         assert!(gs.get_log_masked_summary().is_empty());
+    }
+
+    #[test]
+    fn a_restore_goes_on_with_the_password_it_was_started_with() {
+        use slint::ComponentHandle;
+        let win = test_window();
+        let dir = temp_dir("restore-own-password");
+        let open = |name: &str| {
+            let path = dir.join(name).display().to_string();
+            girocrab_core::Vault::open(path, vec![7; 32]).unwrap()
+        };
+        let (old, vault) = (open("old.db"), open("v.db"));
+        old.create_tag("Aus der Sicherung".into(), String::new())
+            .unwrap();
+        let backup = dir.join("backup.girocrab").display().to_string();
+        old.write_backup(backup.clone(), "geheim1234".into())
+            .unwrap();
+
+        // edited while the question was open
+        win.global::<super::SettingsImportState>()
+            .set_backup_password("etwas anderes".into());
+        let pw = zeroize::Zeroizing::new("geheim1234".to_string());
+        super::restore_after_keys(&win, vault.clone(), backup, pw, false);
+        // the work runs on a thread of its own
+        let restored = (0..1000).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            vault
+                .list_tags()
+                .unwrap()
+                .iter()
+                .any(|t| t.name == "Aus der Sicherung")
+        });
+        assert!(restored);
+        drop((old, vault));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_second_restore_starts_while_the_question_about_the_keys_is_open() {
+        use slint::ComponentHandle;
+        let win = test_window();
+        let dir = temp_dir("restore-keys-busy");
+        let path = dir.join("v.db").display().to_string();
+        let vault = girocrab_core::Vault::open(path, vec![7; 32]).unwrap();
+        let gs = win.global::<super::SettingsImportState>();
+        let pw = || zeroize::Zeroizing::new("geheim1234".to_string());
+        assert!(!gs.get_busy());
+        // „Wiederherstellen …“ is enabled only while `busy` is off
+        super::ask_about_keys(&win, vault.clone(), "Schlüssel?".into(), "a".into(), pw());
+        assert!(gs.get_busy());
+        // no vault is open here: the answer comes too late, and frees the button all the same
+        super::keys_answered(&win, vault.clone(), "a".into(), pw(), Ok(true));
+        assert!(!gs.get_busy());
+        assert!(vault.list_bank_connections().unwrap().is_empty());
+        drop(vault);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_restore_notice_waits_for_its_own_vault_and_is_shown_once() {
+        let win = test_window();
+        let dir = temp_dir("restore-notice");
+        let path = dir.join("v.db").display().to_string();
+        let v = girocrab_core::Vault::open(path, vec![7; 32]).unwrap();
+        super::queue_restore_notice(v.file_path(), "Hinweis zur Schlüsseleinrichtung".into());
+        win.set_sync_status("vorher".into());
+        super::show_pending_restore_notice(&win, &v);
+        assert_eq!(
+            win.get_sync_status(),
+            "Sicherung wiederhergestellt.\nHinweis zur Schlüsseleinrichtung"
+        );
+        win.set_sync_status("vorher".into());
+        super::show_pending_restore_notice(&win, &v);
+        assert_eq!(win.get_sync_status(), "vorher");
+        drop(v);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

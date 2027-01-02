@@ -1248,6 +1248,21 @@ fn holding_of(
 
 const DEPOT_REF: &str = "tr:depot";
 
+/// The account a sync of `only` alone stores along: the depot's trades are read from the timeline of
+/// the cash account, so its bookings belong to them. The cash account alone stays alone (#1124).
+pub(super) fn stored_along(only: &str) -> Option<&'static str> {
+    (only == DEPOT_REF).then_some("tr:cash")
+}
+
+/// Balance of the EUR entry of the cash account; `None` if the bank gave none, so that the stored
+/// balance stays.
+fn cash_balance(eur: &Value) -> Option<i64> {
+    let amount = ["amount", "value"].iter().map(|k| &eur[*k]);
+    amount
+        .filter(|v| !v.is_null())
+        .find_map(|v| json_number_to_cents_rounded(v).ok())
+}
+
 /// A failed subscription request. `transport` = the connection itself failed
 /// (send error, closed socket); otherwise the server refused or stayed silent
 /// and the connection is still usable.
@@ -1809,6 +1824,46 @@ impl Default for TradeRepublicConnector {
     }
 }
 
+/// Opening the connection has no limit of its own: a fetch that hangs there would never end, and
+/// no order could start beside it.
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+async fn open_socket(
+    req: tokio_tungstenite::tungstenite::handshake::client::Request,
+) -> CoreResult<
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+> {
+    let connect = tokio_tungstenite::connect_async_tls_with_config(
+        req,
+        None,
+        false,
+        super::http::ws_connector()?,
+    );
+    let answer = tokio::time::timeout(CONNECT_TIMEOUT, connect)
+        .await
+        .map_err(|_| CoreError::Network {
+            message: trf(
+                "Trade Republic hat auf „{0}“ nicht geantwortet.",
+                &[&"WebSocket"],
+            ),
+        })?;
+    let (ws, _) = answer.map_err(|e| {
+            let detail = match &e {
+                tokio_tungstenite::tungstenite::Error::Http(resp) => format!(
+                    "HTTP {} {}",
+                    resp.status(),
+                    resp.body().as_ref().map(|b| snippet(&crate::text::decode_bank_bytes(b))).unwrap_or_default()
+                ),
+                other => other.to_string(),
+            };
+            if detail.starts_with("HTTP 401") || detail.starts_with("HTTP 403") {
+                return CoreError::BrowserLoginRequired { message: trf("Trade-Republic-Sitzung abgelaufen ({0}). Bitte im Browser-Fenster neu anmelden.", &[&detail]) };
+            }
+            CoreError::Network { message: trf("WebSocket-Verbindung abgelehnt: {0}", &[&detail]) }
+        })?;
+    Ok(ws)
+}
+
 #[async_trait]
 impl BankConnector for TradeRepublicConnector {
     async fn begin(&mut self, ctx: &ConnectContext) -> CoreResult<Phase> {
@@ -1976,20 +2031,7 @@ impl BankConnector for TradeRepublicConnector {
             h.insert("Origin", HeaderValue::from_static(APP_ORIGIN));
             h.insert("User-Agent", HeaderValue::from_static(BROWSER_UA));
         }
-        let (mut ws, _) = tokio_tungstenite::connect_async_tls_with_config(req, None, false, super::http::ws_connector()?).await.map_err(|e| {
-            let detail = match &e {
-                tokio_tungstenite::tungstenite::Error::Http(resp) => format!(
-                    "HTTP {} {}",
-                    resp.status(),
-                    resp.body().as_ref().map(|b| snippet(&crate::text::decode_bank_bytes(b))).unwrap_or_default()
-                ),
-                other => other.to_string(),
-            };
-            if detail.starts_with("HTTP 401") || detail.starts_with("HTTP 403") {
-                return CoreError::BrowserLoginRequired { message: trf("Trade-Republic-Sitzung abgelaufen ({0}). Bitte im Browser-Fenster neu anmelden.", &[&detail]) };
-            }
-            CoreError::Network { message: trf("WebSocket-Verbindung abgelehnt: {0}", &[&detail]) }
-        })?;
+        let mut ws = open_socket(req).await?;
         let hello = json!({"locale": "de", "platformId": "webtrading", "platformVersion": "safari - 18.0.0", "clientId": "app.traderepublic.com", "clientVersion": "1.2.0"});
         ws.send(Message::text(format!("connect 31 {hello}")))
             .await
@@ -2043,11 +2085,10 @@ impl BankConnector for TradeRepublicConnector {
             .find(|c| c["currencyId"].as_str().unwrap_or("EUR") == "EUR")
             .cloned()
             .unwrap_or(Value::Null);
-        let balance = if eur["amount"].is_null() {
-            amount_cents(&eur["value"])
-        } else {
-            amount_cents(&eur["amount"])
-        };
+        let balance = cash_balance(&eur);
+        if balance.is_none() {
+            out.balances_unknown.push("tr:cash".into());
+        }
         let iban = ["iban", "accountNumber"]
             .iter()
             .find_map(|k| {
@@ -2065,7 +2106,7 @@ impl BankConnector for TradeRepublicConnector {
             account_number: self.session.phone.clone(),
             currency: "EUR".into(),
             kind: AccountKind::Checking,
-            balance_cents: balance,
+            balance_cents: balance.unwrap_or(0),
             balance_date: super::today(),
         });
 
@@ -2083,8 +2124,8 @@ impl BankConnector for TradeRepublicConnector {
         // of moving on with data that is thrown away (a cash-only sync would drop the depot's
         // activities of a history batch for good, review of #1660).
         let single_account = ctx.only_account.is_some();
-        let read_cash_details = ctx.only_account.as_deref().is_none_or(|r| r == "tr:cash")
-            && !ctx.skipped_accounts.contains("tr:cash");
+        // (the cash account's bookings are stored in every case, see `stored_along`)
+        let read_cash_details = !ctx.skipped_accounts.contains("tr:cash");
         let mut transfer_ids = std::collections::HashSet::new();
         let (history_done, resume) = history_scope(&self.session, single_account);
         let mut next_history_page = None;
@@ -3011,6 +3052,15 @@ pub(crate) fn ensure_saveback_credits(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_missing_cash_balance_is_not_zero() {
+        use serde_json::{Value, json};
+        assert_eq!(super::cash_balance(&json!({"amount": 12.5})), Some(12_50));
+        assert_eq!(super::cash_balance(&json!({"value": 0})), Some(0));
+        assert_eq!(super::cash_balance(&json!({"currencyId": "EUR"})), None);
+        assert_eq!(super::cash_balance(&Value::Null), None);
+    }
+
     #[test]
     fn documents_reach_back_to_the_catchup_day_only_when_it_is_earlier() {
         assert_eq!(super::window_start(None, "2026-08-01"), "2026-08-01");
@@ -4090,6 +4140,21 @@ mod tests {
         let names = std::collections::HashMap::new();
         let holdings = fetch_portfolio(&mut ws, &mut sub_id, "", &names).await;
         (holdings, ws.sent)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_never_opens_ends_with_an_error() {
+        // takes the connection, never answers
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("wss://{}", silent.local_addr().unwrap());
+        let start = tokio::time::Instant::now();
+        let opening = open_socket(url.into_client_request().unwrap());
+        let error = tokio::time::timeout(std::time::Duration::from_secs(120), opening)
+            .await
+            .expect("has a limit of its own")
+            .unwrap_err();
+        assert!(error.to_string().contains("nicht geantwortet"), "{error}");
+        assert_eq!(start.elapsed().as_secs(), 30);
     }
 
     #[tokio::test(start_paused = true)]

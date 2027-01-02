@@ -27,7 +27,7 @@ pub use collect::{CollectionItem, DebitFile, DirectDebitRequest};
 pub use csv::{
     MandateCsvColumn, MandateCsvImport, MandateCsvRow, MandateImportResult, parse_mandate_csv,
 };
-pub(crate) use merge::merge_attached;
+pub(crate) use merge::{merge_attached, merge_collection_uncertain};
 pub use returns::{MandateBooking, return_reason};
 pub(crate) use returns::{mandate_return_ack, merge_ack};
 pub(crate) use unclear::{CollectionStatus, recover_sending};
@@ -299,7 +299,10 @@ impl Vault {
     pub fn save_mandate(&self, id: Option<i64>, input: MandateInput) -> Result<Mandate, CoreError> {
         let new_id = {
             let db = self.db()?;
-            store_mandate(&db, id, &input)?
+            let tx = db.unchecked_transaction()?;
+            let new_id = store_mandate(&tx, id, &input)?;
+            tx.commit()?;
+            new_id
         };
         self.mandate(new_id)?
             .ok_or_else(|| CoreError::invalid(tr("Das Mandat gibt es nicht mehr.")))
@@ -357,12 +360,16 @@ impl Vault {
     /// bookings; the mandate reference remains in their text.
     pub fn delete_mandate(&self, id: i64) -> Result<(), CoreError> {
         let db = self.db()?;
-        let key = merge::key_of(&db, id)?;
-        db.execute("DELETE FROM mandates WHERE id = ?1", [id])?;
+        // with the marks: else a copy of another device comes back without them
+        let tx = db.unchecked_transaction()?;
+        let key = merge::key_of(&tx, id)?;
+        tx.execute("DELETE FROM mandates WHERE id = ?1", [id])?;
         if let Some((account_id, reference, updated, last)) = key {
             let stamp = next_version_stamp(updated);
-            merge::mark_deleted(&db, account_id, &reference, stamp, last.map(|d| (d, stamp)))?;
+            merge::mark_deleted(&tx, account_id, &reference, stamp, last.map(|d| (d, stamp)))?;
+            unclear::keep_of(&tx, id, account_id, &reference, stamp)?;
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -479,6 +486,7 @@ pub(crate) fn store_mandate(
             {
                 let stamp = next_version_stamp(updated);
                 merge::mark_deleted(db, acc, &old_ref, stamp, last.map(|d| (d, stamp)))?;
+                unclear::keep_of(db, id, acc, &old_ref, stamp)?;
             }
             merge::unmark_deleted(db, input.account_id, &reference)?;
             id

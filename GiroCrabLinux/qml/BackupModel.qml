@@ -3,7 +3,7 @@ import QtQuick
 
 // VaultBackupUI.swift › VaultBackup + AppModel+Backup.swift: „Tresor sichern …“ /
 // „Tresor wiederherstellen …“ (Einstellungen › Sicherheit, and „Vorhandene Daten importieren“
-// › Datenbank › GiroCrab). Always the own vault (core `write_backup` / `restore_backup` in
+// › Datenbank › GiroCrab). Always the own vault (core `write_backup` / `restore_confirmed_backup` in
 // src/dispatch.rs), also while the demo is shown.
 QtObject {
     id: backup
@@ -11,6 +11,24 @@ QtObject {
     readonly property int minPasswordLength: 8
     /// A backup is being written or restored (one at a time).
     property bool busy: false
+    /// Backup waiting for an explicit RAH-10 adoption decision (GCI-FD-2):
+    /// { path, password, prompt, done }. Shown by a ConfirmDialog in each caller.
+    property var legacyRah10Pending: null
+    /// Counts the locks: what was prepared before one ends there, even if the vault is open again.
+    property int locks: 0
+    readonly property Connections lock: Connections {
+        target: AppModel
+        function onIsUnlockedChanged() { if (!AppModel.isUnlocked) { backup.locks++; backup.cancelLegacyRah10Pending() } }
+    }
+    /// What a restore had to say that ended while its vault was locked. There is only the one own
+    /// vault file (src/dispatch.rs › vault_path); the app reset starts a new process.
+    property string noticeAfterUnlock: ""
+    /// The own vault is shown again (AppModel.useVault).
+    function showNoticeAfterUnlock() {
+        if (noticeAfterUnlock === "" || !AppModel.isUnlocked || AppModel.demoActive) return
+        AppModel.toast = noticeAfterUnlock
+        noticeAfterUnlock = ""
+    }
 
     /// VaultBackup.acceptable: long enough and typed the same twice.
     function acceptable(password, repeated) {
@@ -42,10 +60,22 @@ QtObject {
         })
     }
 
+    /// AppModel.restorePreview: what a restore would replace in the own vault, or null and why not.
+    function restorePreview(done) {
+        if (busy) { done(null, qsTr("Eine Sicherung läuft gerade. Bitte warten Sie, bis sie fertig ist.")); return }
+        if (!AppModel.hasOwnVault) { done(null, qsTr("Bitte zuerst Ihren eigenen Tresor öffnen, dann die Sicherung wiederherstellen.")); return }
+        busy = true
+        AppModel.coreAsync("restore_preview", {}, preview => { busy = false; done(preview, "") },
+                           err => { busy = false; done(null, AppModel.parseCoreError(err).message) })
+    }
+
     /// AppModel.restoreBackup: replaces the own vault's contents with the backup and shows
-    /// it. `done(ok, error)`; on failure nothing changed and `error` says why (the Mac shows
-    /// it as a toast, the import assistant below its form).
-    function restoreBackup(path, password, done) {
+    /// it; call it through RestoreQuestion.qml. `state`: of the preview the user confirmed, the core
+    /// replaces nothing else (#4049). `confirmLegacyRah10`: the user's explicit decision about
+    /// device-bound RAH-10 keys (GCI-FD-2). `done(ok, error, changed)`; on failure `error` says why
+    /// (the Mac shows it as a toast, the import assistant below its form). `changed`: the vault
+    /// holds other data by now, nothing was replaced, ask again.
+    function restoreBackup(path, password, state, confirmLegacyRah10, done) {
         if (busy) { if (done) done(false, qsTr("Eine Sicherung läuft gerade. Bitte warten Sie, bis sie fertig ist.")); return }
         if (!AppModel.hasOwnVault) {
             const msg = qsTr("Bitte zuerst Ihren eigenen Tresor öffnen, dann die Sicherung wiederherstellen.")
@@ -53,22 +83,67 @@ QtObject {
             return
         }
         busy = true
-        AppModel.coreAsync("restore_backup", { backup_path: path, password: password }, () => {
-            busy = false
-            // also from the demo an empty vault shows on a new device. The Mac then calls
-            // syncNow() (iCloud merge); Linux has no folder sync yet, so nothing follows.
-            if (AppModel.hasOwnVault) AppModel.useVault(false)
-            AppModel.toast = qsTr("Tresor aus der Sicherung wiederhergestellt")
-            if (done) done(true, "")
+        const started = locks
+        // A legacy backup's device-bound RAH-10 keys need the user's explicit decision
+        // (GCI-FD-2) before anything may be replaced. Ask before the preview/restore attempt;
+        // `legacyRah10Pending` stays busy until resolveLegacyRah10Pending or
+        // cancelLegacyRah10Pending answers, so no other restore can race the decision.
+        AppModel.coreAsync("legacy_rah10_confirmation_message", { backup_path: path, password: password }, prompt => {
+            if (started !== locks) { busy = false; if (done) done(false, ""); return }
+            if (prompt && prompt.length > 0) {
+                legacyRah10Pending = { path: path, password: password, state: state, prompt: prompt, done: done }
+            } else {
+                restoreConfirmed(path, password, state, false, done)
+            }
         }, err => {
             busy = false
-            // the core released the refund pin (the restore may have replaced data before it
-            // failed): an open refund sheet must not act on its booking ids any more
-            AppModel.refundBookingID = null
-            AppModel.refundGroupIDs = null
-            // the refund card reloads too: its rows may predate data the failed restore replaced
-            AppModel.refundLinksRevision++
-            if (done) done(false, AppModel.parseCoreError(err).message)
+            if (done) done(false, started !== locks ? "" : AppModel.parseCoreError(err).message)
         })
+    }
+
+    /// Called by the ConfirmDialog when the user explicitly adopts or rejects legacy keys.
+    function resolveLegacyRah10Pending(confirm) {
+        const p = legacyRah10Pending
+        if (!p) return
+        legacyRah10Pending = null
+        restoreConfirmed(p.path, p.password, p.state, confirm, p.done)
+    }
+
+    /// The dialog was dismissed without a choice, or the vault was locked: nothing is restored.
+    function cancelLegacyRah10Pending() {
+        const p = legacyRah10Pending
+        if (!p) return
+        legacyRah10Pending = null
+        busy = false
+        if (p.done) p.done(false, "")
+    }
+
+    function restoreConfirmed(path, password, state, confirmLegacyRah10, done) {
+        busy = true
+        AppModel.coreAsync("restore_confirmed_backup_with_legacy_rah10_confirmation",
+            { backup_path: path, password: password, expected_state: state, confirm_legacy_rah10: confirmLegacyRah10 },
+            outcome => {
+                busy = false
+                if (!outcome.replaced) { if (done) done(false, "", true); return }
+                // also from the demo an empty vault shows on a new device. The Mac then calls
+                // syncNow() (iCloud merge); Linux has no folder sync yet, so nothing follows.
+                const text = qsTr("Tresor aus der Sicherung wiederhergestellt")
+                // also why the old app log is still there: the restore stands all the same (ADR 0007)
+                const all = outcome.notice ? (text + "\n" + outcome.notice) : text
+                const shown = AppModel.hasOwnVault && AppModel.isUnlocked
+                if (outcome.notice && !shown) noticeAfterUnlock = all
+                if (AppModel.hasOwnVault) AppModel.useVault(false)
+                AppModel.toast = shown ? all : text
+                if (done) done(true, "")
+            }, err => {
+                busy = false
+                // the core released the refund pin (the restore may have replaced data before it
+                // failed): an open refund sheet must not act on its booking ids any more
+                AppModel.refundBookingID = null
+                AppModel.refundGroupIDs = null
+                // the refund card reloads too: its rows may predate data the failed restore replaced
+                AppModel.refundLinksRevision++
+                if (done) done(false, AppModel.parseCoreError(err).message)
+            })
     }
 }

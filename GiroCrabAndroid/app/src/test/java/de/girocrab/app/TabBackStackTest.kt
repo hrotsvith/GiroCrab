@@ -12,14 +12,8 @@ class TabBackStackTest {
     }
 
     @Test
-    fun popFromPortfolioWithEmptyHistoryReturnsToAccounts() {
-        val popped = TabBackStack.pop(emptyList(), MainTab.Portfolio)
-        assertEquals(MainTab.Accounts to emptyList<MainTab>(), popped)
-    }
-
-    @Test
     fun popFromOtherTabWithEmptyHistoryReturnsToBookings() {
-        for (tab in listOf(MainTab.Accounts, MainTab.Analytics, MainTab.Payments, MainTab.More)) {
+        for (tab in MainTab.entries - MainTab.Bookings) {
             val popped = TabBackStack.pop(emptyList(), tab)
             assertEquals(MainTab.Bookings to emptyList<MainTab>(), popped)
         }
@@ -76,5 +70,29 @@ class TabBackStackTest {
         assertEquals(MainTab.Bookings, nextPop.first)
         assertEquals(emptyList<MainTab>(), nextPop.second)
         assertNull(TabBackStack.pop(nextPop.second, nextPop.first))
+    }
+
+    @Test
+    fun bookingsTabStateKeySeparatesVaultsAndTabs() {
+        // Tab-Zustand im SaveableStateHolder: ein anderer Tresor darf den Zustand des
+        // bisherigen Tresors nie wiederherstellen (CodeRabbit, Umsatzfilter).
+        val vaultA = bookingsTabStateKey("vault-a", MainTab.Bookings)
+        val vaultB = bookingsTabStateKey("vault-b", MainTab.Bookings)
+        val paymentsA = bookingsTabStateKey("vault-a", MainTab.Payments)
+        assert(vaultA != vaultB)
+        assert(vaultA != paymentsA)
+        assertEquals(vaultA, bookingsTabStateKey("vault-a", MainTab.Bookings))
+        // Ohne Tresor-Identität (locked/demo) bleibt der Key stabil und null-sicher.
+        assertEquals("tab-Bookings-none", bookingsTabStateKey(null, MainTab.Bookings))
+    }
+
+    @Test
+    fun restoredTabStateStaysUntilItIsClearWhichVaultComesBack() {
+        // App-Start nach dem Ende des Prozesses: noch kein Tresor geöffnet.
+        assertNull(staleTabVault(vaultSession = 0, currentVaultKey = null, savedVaultKey = "vault-a"))
+        assertNull(staleTabVault(vaultSession = 1, currentVaultKey = "vault-a", savedVaultKey = "vault-a"))
+        // Ein anderer Tresor oder die Demo sieht den alten Zustand nicht.
+        assertEquals("vault-a", staleTabVault(vaultSession = 1, currentVaultKey = "vault-b", savedVaultKey = "vault-a"))
+        assertEquals("vault-a", staleTabVault(vaultSession = 1, currentVaultKey = null, savedVaultKey = "vault-a"))
     }
 }

@@ -1,5 +1,7 @@
 package de.girocrab.app.security
 
+import de.girocrab.app.model.AssetPriceRefresh
+import de.girocrab.app.model.AssetHistoryPoint
 import de.girocrab.app.model.BookingCategorySuggestion
 import de.girocrab.app.model.BookingsPaging
 import de.girocrab.app.model.DocumentFilter
@@ -9,6 +11,7 @@ import de.girocrab.app.model.FlowTotals
 import de.girocrab.app.model.MerchantHistory
 import de.girocrab.app.model.MerchantTally
 import de.girocrab.app.model.RecurrenceInterval
+import de.girocrab.app.model.RestorePreview
 import de.girocrab.app.model.MandateScheme
 import de.girocrab.app.model.CategoryRole
 import de.girocrab.app.model.CategoryRoleChoice
@@ -17,7 +20,14 @@ import de.girocrab.app.model.CoreCategoryBudgetProgress
 import de.girocrab.app.model.CoreKpiShare
 import de.girocrab.app.model.CryptoRefreshResult
 import de.girocrab.app.model.CryptoPositionRow
+import de.girocrab.app.model.SavingsPlanRow
+import de.girocrab.app.model.SecurityTransactionRow
+import de.girocrab.app.model.ValuePositionRow
+import de.girocrab.app.model.TangibleAsset
+import de.girocrab.app.model.HoldingClassificationRow
 import de.girocrab.app.model.DepotValuePoint
+import de.girocrab.app.model.WealthHistoryPointRow
+import de.girocrab.app.model.CurrencyWealthHistoryRow
 import de.girocrab.app.model.TanMethod
 import de.girocrab.app.model.UserGroup
 import de.girocrab.app.model.VaultSnapshot
@@ -33,9 +43,12 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import uniffi.girocrab_core.Account as CoreAccount
 import uniffi.girocrab_core.AccountKind as CoreAccountKind
 import uniffi.girocrab_core.AssetItem as CoreAssetItem
+import uniffi.girocrab_core.AssetPriceRefresh as CoreAssetPriceRefresh
+import uniffi.girocrab_core.DailyBalance as CoreDailyBalance
 import uniffi.girocrab_core.Mandate as CoreMandate
 import uniffi.girocrab_core.ManualLoan as CoreManualLoan
 import uniffi.girocrab_core.ManualBookingSetup as CoreManualBookingSetup
+import uniffi.girocrab_core.LoanSetup as CoreLoanSetup
 import uniffi.girocrab_core.StandingOrderInfo as CoreStandingOrder
 import uniffi.girocrab_core.PlannedPayment as CorePlannedPayment
 import uniffi.girocrab_core.BankConnection as CoreBankConnection
@@ -58,6 +71,7 @@ import uniffi.girocrab_core.PeriodCashflow as CorePeriodCashflow
 import uniffi.girocrab_core.SelectionFlow as CoreSelectionFlow
 import uniffi.girocrab_core.PeriodGranularity as CorePeriodGranularity
 import uniffi.girocrab_core.RecurrenceInterval as CoreRecurrenceInterval
+import uniffi.girocrab_core.RestorePreview as CoreRestorePreview
 import uniffi.girocrab_core.Holding as CoreHolding
 import uniffi.girocrab_core.Rule as CoreRule
 import uniffi.girocrab_core.RuleSkips as CoreRuleSkips
@@ -96,9 +110,21 @@ import uniffi.girocrab_core.MerchantStats as CoreMerchantStats
 import uniffi.girocrab_core.MergeStats as CoreMergeStatsRecord
 import uniffi.girocrab_core.DocumentInfo as CoreDocumentInfo
 import uniffi.girocrab_core.DocumentFilter as CoreDocumentFilter
+import uniffi.girocrab_core.SavingsPlan as CoreSavingsPlan
+import uniffi.girocrab_core.SecurityTransaction as CoreSecurityTransaction
+import uniffi.girocrab_core.ValuePosition as CoreValuePosition
+import uniffi.girocrab_core.SecurityDirection as CoreSecurityDirection
 import uniffi.girocrab_core.DepotValuePoint as CoreDepotValuePoint
 import uniffi.girocrab_core.CryptoPosition as CoreCryptoPosition
 import uniffi.girocrab_core.CryptoPriceRefresh as CoreCryptoPriceRefresh
+import uniffi.girocrab_core.WealthHistoryPoint as CoreWealthHistoryPoint
+import uniffi.girocrab_core.CurrencyWealthHistory as CoreCurrencyWealthHistory
+import uniffi.girocrab_core.InvestmentDashboard as CoreInvestmentDashboard
+import uniffi.girocrab_core.AssetItemSetup as CoreAssetItemSetup
+import uniffi.girocrab_core.AssetInterpolation as CoreAssetInterpolation
+import uniffi.girocrab_core.ClassifiedAsset as CoreClassifiedAsset
+import uniffi.girocrab_core.AssetClass as CoreAssetClass
+import uniffi.girocrab_core.InstrumentKind as CoreInstrumentKind
 
 /**
  * Handle on an open vault of `girocrab-core`, reached through the UniFFI bindings.
@@ -201,6 +227,8 @@ data class CoreMergeStats(
  */
 data class ManagedVault(val id: String, val name: String, val path: String)
 
+data class RestoreOutcome(val replaced: Boolean, val notice: String)
+
 interface OwnVault : AutoCloseable {
     /**
      * Path of the vault file this handle was opened from. Used to keep the open vault from being
@@ -243,8 +271,35 @@ interface OwnVault : AutoCloseable {
     /** Chooses the FinTS registration the core sends: `builtin`, `own`, or empty = not decided. */
     fun setFintsProductIdMode(mode: String)
 
-    /** Replaces this vault's contents with a backup (`Vault::restore_backup`). */
-    fun restoreBackup(backupPath: String, password: String)
+    /** What a restore would replace, and whether to ask first (`Vault::restore_preview`, #4049). */
+    fun restorePreview(): RestorePreview =
+        throw UnsupportedOperationException("restorePreview läuft hier nicht über den Kern")
+
+    /**
+     * Replaces this vault's contents with a backup (`Vault::restore_confirmed_backup`).
+     * [expectedState] is the [RestorePreview.state] the user was shown; false = the data has
+     * changed since and nothing was replaced.
+     */
+    fun restoreConfirmedBackup(backupPath: String, password: String, expectedState: String): Boolean =
+        throw UnsupportedOperationException("restoreConfirmedBackup läuft hier nicht über den Kern")
+
+    /**
+     * Confirmed restore that also carries the explicit RAH-10 decision (GCI-FD-2).
+     * `replaced == false`: the vault changed since the preview and nothing was replaced.
+     */
+    fun restoreConfirmedBackupWithLegacyRah10Confirmation(
+        backupPath: String,
+        password: String,
+        expectedState: String,
+        confirmLegacyRah10: Boolean,
+    ): RestoreOutcome = RestoreOutcome(replaced = restoreConfirmedBackup(backupPath, password, expectedState), notice = "")
+
+    /**
+     * Localized prompt before adopting device-bound RAH-10 keys from a legacy backup
+     * (`Vault::legacy_rah10_confirmation_message`); empty when none can be adopted.
+     * Default-deny when no native implementation is wired.
+     */
+    fun legacyRah10ConfirmationMessage(backupPath: String, password: String): String = ""
 
     /**
      * Merges another device's sync snapshot that uses this vault's own key
@@ -373,6 +428,72 @@ interface OwnVault : AutoCloseable {
     /** 4.7: refreshes crypto prices from the core's price source. */
     suspend fun refreshCryptoPrices(): CryptoRefreshResult =
         throw UnsupportedOperationException("refreshCryptoPrices läuft hier nicht über den Kern")
+    /** #3927: total wealth history across cash, depots, tangible items and liabilities. */
+    fun wealthHistory(
+        cashIds: List<Long>,
+        depotIds: List<Long>,
+        itemIds: List<Long>,
+        liabilityIds: List<Long>,
+        days: Int,
+    ): List<WealthHistoryPointRow> =
+        throw UnsupportedOperationException("wealthHistory läuft hier nicht über den Kern")
+
+    /** #3927: total wealth history per foreign currency. */
+    fun wealthHistoryOtherCurrencies(
+        cashIds: List<Long>,
+        depotIds: List<Long>,
+        itemIds: List<Long>,
+        liabilityIds: List<Long>,
+        days: Int,
+    ): List<CurrencyWealthHistoryRow> =
+        throw UnsupportedOperationException("wealthHistoryOtherCurrencies läuft hier nicht über den Kern")
+    /** 4.7: value history of one tangible asset (`Vault::asset_item_history`). */
+    fun assetItemHistory(itemId: Long): List<AssetHistoryPoint> =
+        throw UnsupportedOperationException("assetItemHistory läuft hier nicht über den Kern")
+    /** 4.7: securities activities of one depot (`Vault::list_security_transactions`). */
+    fun listSecurityTransactions(accountId: Long): List<SecurityTransactionRow> =
+        throw UnsupportedOperationException("listSecurityTransactions läuft hier nicht über den Kern")
+
+    /** 4.7: value-history positions of one depot (`Vault::depot_value_positions`). */
+    fun depotValuePositions(accountId: Long): List<ValuePositionRow> =
+        throw UnsupportedOperationException("depotValuePositions läuft hier nicht über den Kern")
+
+    /** 4.7: recognized savings plans of one depot (`Vault::depot_savings_plans`). */
+    fun depotSavingsPlans(accountId: Long, months: Int, endOffsetMonths: Int): List<SavingsPlanRow> =
+        throw UnsupportedOperationException("depotSavingsPlans läuft hier nicht über den Kern")
+    /** 4.7: tangible asset accounts known to the core. */
+    fun listTangibleAccountIds(): List<Long> =
+        throw UnsupportedOperationException("listTangibleAccountIds läuft hier nicht über den Kern")
+
+    /** 4.7: creates a new tangible asset account and returns its id. */
+    fun createTangibleAccount(name: String): Long =
+        throw UnsupportedOperationException("createTangibleAccount läuft hier nicht über den Kern")
+
+    /** 4.7: dates of all stored quantity/value points for an asset (for acquisition-date checks). */
+    fun assetItemPointDates(itemId: Long): List<String> = emptyList()
+
+    /** 4.7: creates or updates a manual tangible asset (`Vault::save_asset_item`). */
+    fun saveAssetItem(asset: TangibleAsset): Long =
+        throw UnsupportedOperationException("saveAssetItem läuft hier nicht über den Kern")
+
+    /** 4.7: sets the manual value per piece for [date] (`Vault::set_asset_value`). */
+    fun setAssetValue(itemId: Long, date: String, valueCents: Long): Unit =
+        throw UnsupportedOperationException("setAssetValue läuft hier nicht über den Kern")
+
+    /** 4.7: deletes a tangible asset (`Vault::delete_asset_item`). */
+    fun deleteAssetItem(itemId: Long): Unit =
+        throw UnsupportedOperationException("deleteAssetItem läuft hier nicht über den Kern")
+    /** 4.7: classified holdings of one depot (`Vault::classified_assets`). */
+    fun classifiedAssets(accountId: Long): List<HoldingClassificationRow> =
+        throw UnsupportedOperationException("classifiedAssets läuft hier nicht über den Kern")
+
+    /** 4.7: sets or removes (`null`) the asset-class override. */
+    fun setAssetClassOverride(securityKey: String, value: String?): Unit =
+        throw UnsupportedOperationException("setAssetClassOverride läuft hier nicht über den Kern")
+
+    /** 4.7: sets or removes (`null`) the instrument-kind override. */
+    fun setInstrumentOverride(securityKey: String, value: String?): Unit =
+        throw UnsupportedOperationException("setInstrumentOverride läuft hier nicht über den Kern")
 
     /**
      * 4.8b: Setzt (`domain`) oder entfernt (`null`) die manuelle Logo-Domain eines Händlers
@@ -390,6 +511,10 @@ interface OwnVault : AutoCloseable {
      * kann; eine leere Domain beantwortet der Kern ebenfalls mit `null`.
      */
     suspend fun fetchLogo(domain: String): ByteArray? = null
+
+    /** Fetches missing metal/asset prices (`Vault::refresh_asset_prices`). */
+    suspend fun refreshAssetPrices(force: Boolean): AssetPriceRefresh =
+        throw UnsupportedOperationException("refreshAssetPrices läuft hier nicht über den Kern")
 
 
     // ---- Dokumente lesen (Block 4.1a) ----
@@ -587,6 +712,18 @@ interface OwnVault : AutoCloseable {
         originalCents: Long,
         remainingCents: Long,
     ): Long = throw UnsupportedOperationException("createOfflineLoan läuft hier nicht über den Kern")
+
+    /** Legt ein manuelles Darlehen (`Vault::create_manual_loan`) an; liefert die Konto-Id. */
+    fun createManualLoan(setup: CoreLoanSetup): Long =
+        throw UnsupportedOperationException("createManualLoan läuft hier nicht über den Kern")
+
+    /** Ändert die Stammdaten eines manuellen Darlehens (`Vault::update_manual_loan`). */
+    fun updateManualLoan(accountId: Long, setup: CoreLoanSetup): Unit =
+        throw UnsupportedOperationException("updateManualLoan läuft hier nicht über den Kern")
+
+    /** Löscht ein archiviertes Konto (`Vault::delete_account`). */
+    fun deleteAccount(accountId: Long): Unit =
+        throw UnsupportedOperationException("deleteAccount läuft hier nicht über den Kern")
 
     /** Stammdatenbearbeitung (4.2): die Setter des Kerns, nur im eigenen Tresor. */
     fun renameAccount(accountId: Long, name: String): Unit =
@@ -1155,7 +1292,7 @@ class NativeVaultOpener {
         /** Directory-based FFI calls must never run on a handle that was already closed. */
         private inline fun <T> withOpenHandle(what: String, block: () -> T): T =
             synchronized(stateLock) {
-                check(!closed) { "Tresor-Handle ist geschlossen ($what)." }
+                check(!closed) { "Der Tresor ist nicht mehr geöffnet." }
                 block()
             }
 
@@ -1250,9 +1387,43 @@ class NativeVaultOpener {
             }
         }
 
-        override fun restoreBackup(backupPath: String, password: String) {
-            callWith("restoreBackup", backupPath, password)
+        override fun restorePreview(): RestorePreview {
+            val p = callWith("restorePreview") as? CoreRestorePreview
+                ?: throw IllegalStateException("restorePreview did not return a preview")
+            return RestorePreview(
+                needsConfirmation = p.needsConfirmation,
+                accounts = p.accounts.toLong(),
+                bookings = p.bookings.toLong(),
+                categories = p.categories.toLong(),
+                rules = p.rules.toLong(),
+                tags = p.tags.toLong(),
+                documents = p.documents.toLong(),
+                other = p.other,
+                state = p.state,
+            )
         }
+
+        override fun restoreConfirmedBackup(backupPath: String, password: String, expectedState: String): Boolean =
+            callWith("restoreConfirmedBackup", backupPath, password, expectedState) as Boolean
+
+        override fun restoreConfirmedBackupWithLegacyRah10Confirmation(
+            backupPath: String,
+            password: String,
+            expectedState: String,
+            confirmLegacyRah10: Boolean,
+        ): RestoreOutcome {
+            val o = callWith(
+                "restoreConfirmedBackupWithLegacyRah10Confirmation",
+                backupPath,
+                password,
+                expectedState,
+                confirmLegacyRah10,
+            ) as uniffi.girocrab_core.ConfirmedRestoreOutcome
+            return RestoreOutcome(replaced = o.replaced, notice = o.notice)
+        }
+
+        override fun legacyRah10ConfirmationMessage(backupPath: String, password: String): String =
+            callWith("legacyRah10ConfirmationMessage", backupPath, password) as String
 
         override fun mergePeerSnapshot(otherPath: String): CoreMergeStats =
             mergeStats(callWith("mergePeerSnapshot", otherPath))
@@ -1306,6 +1477,20 @@ class NativeVaultOpener {
             val raw = callWith("createOfflineLoan", name, currency, originalCents, remainingCents)
             return (raw as? Number)?.toLong()
                 ?: throw IllegalStateException("createOfflineLoan did not return an id")
+        }
+
+        override fun createManualLoan(setup: CoreLoanSetup): Long {
+            val raw = callWith("createManualLoan", setup)
+            return (raw as? Number)?.toLong()
+                ?: throw IllegalStateException("createManualLoan did not return an id")
+        }
+
+        override fun updateManualLoan(accountId: Long, setup: CoreLoanSetup) {
+            callWith("updateManualLoan", accountId, setup)
+        }
+
+        override fun deleteAccount(accountId: Long) {
+            callWith("deleteAccount", accountId)
         }
 
         override fun renameAccount(accountId: Long, name: String) {
@@ -1771,7 +1956,7 @@ class NativeVaultOpener {
         @Suppress("UNCHECKED_CAST")
         override fun connectionStatus(connectionId: Long): ConnectionStatus {
             val value = callWith("connectionStatus", connectionId) as? CoreConnectionStatus
-                ?: throw IllegalStateException("connectionStatus lieferte keinen Kern-Status")
+                ?: throw IllegalStateException("Der Bankzugang konnte nicht gelesen werden.")
             return ConnectionStatus(
                 hasPin = value.hasPin,
                 hasSession = value.hasSession,
@@ -2071,6 +2256,88 @@ class NativeVaultOpener {
             }
         }
 
+        override fun classifiedAssets(accountId: Long): List<HoldingClassificationRow> {
+            val raw = callWith("classifiedAssets", accountId) as? List<*>
+                ?: throw IllegalStateException("classifiedAssets lieferte keine Klassifikationen")
+            return raw.map { row ->
+                val asset = row as? CoreClassifiedAsset
+                    ?: throw IllegalStateException("classifiedAssets lieferte einen ungültigen Eintrag")
+                HoldingClassificationRow(
+                    holdingIsin = asset.holding.isin,
+                    holdingWkn = asset.holding.wkn,
+                    holdingName = asset.holding.name,
+                    securityKey = asset.classification.securityKey,
+                    assetClass = asset.classification.assetClass.name,
+                    assetClassSource = asset.classification.assetClassSource.name,
+                    instrument = asset.classification.instrument.name,
+                    instrumentSource = asset.classification.instrumentSource.name,
+                )
+            }
+        }
+
+        override fun wealthHistory(
+            cashIds: List<Long>,
+            depotIds: List<Long>,
+            itemIds: List<Long>,
+            liabilityIds: List<Long>,
+            days: Int,
+        ): List<WealthHistoryPointRow> {
+            val raw = callWith("wealthHistory", cashIds, depotIds, itemIds, liabilityIds, days)
+                as? List<*> ?: throw IllegalStateException("wealthHistory lieferte keine Historie")
+            return raw.map { row ->
+                val p = row as? CoreWealthHistoryPoint
+                    ?: throw IllegalStateException("wealthHistory lieferte einen ungültigen Punkt")
+                WealthHistoryPointRow(date = p.date, grossCents = p.grossCents, netCents = p.netCents)
+            }
+        }
+
+        override fun wealthHistoryOtherCurrencies(
+            cashIds: List<Long>,
+            depotIds: List<Long>,
+            itemIds: List<Long>,
+            liabilityIds: List<Long>,
+            days: Int,
+        ): List<CurrencyWealthHistoryRow> {
+            val raw = callWith("wealthHistoryOtherCurrencies", cashIds, depotIds, itemIds, liabilityIds, days)
+                as? List<*> ?: return emptyList()
+            return raw.map { row ->
+                val c = row as? CoreCurrencyWealthHistory
+                    ?: throw IllegalStateException("wealthHistoryOtherCurrencies lieferte eine ungültige Reihe")
+                CurrencyWealthHistoryRow(
+                    currency = c.currency,
+                    points = c.points.map { p ->
+                        WealthHistoryPointRow(date = p.date, grossCents = p.grossCents, netCents = p.netCents)
+                    },
+                )
+            }
+        }
+
+        override fun listSecurityTransactions(accountId: Long): List<SecurityTransactionRow> {
+            val raw = callWith("listSecurityTransactions", accountId) as? List<*>
+                ?: throw IllegalStateException("listSecurityTransactions lieferte keine Aktivitäten")
+            return raw.map { row ->
+                val tx = row as? CoreSecurityTransaction
+                    ?: throw IllegalStateException("listSecurityTransactions lieferte einen ungültigen Eintrag")
+                SecurityTransactionRow(
+                    id = tx.id.toString(),
+                    date = tx.bookingDate,
+                    name = tx.name,
+                    direction = when (tx.direction) {
+                        CoreSecurityDirection.BUY -> "Kauf"
+                        CoreSecurityDirection.SELL -> "Verkauf"
+                        CoreSecurityDirection.DIVIDEND -> "Dividende"
+                        CoreSecurityDirection.FEE -> "Gebühr"
+                        CoreSecurityDirection.TAX -> "Steuer"
+                        CoreSecurityDirection.TAX_REFUND -> "Steuererstattung"
+                        CoreSecurityDirection.OTHER -> "Sonstiges"
+                    },
+                    quantity = tx.quantity,
+                    valueCents = tx.valueCents,
+                    currency = tx.currency.ifBlank { "EUR" },
+                )
+            }
+        }
+
         override fun saveCryptoPosition(
             accountId: Long,
             previousSymbol: String?,
@@ -2094,9 +2361,123 @@ class NativeVaultOpener {
                 error = value.error,
             )
         }
+        @Suppress("UNCHECKED_CAST")
+        override fun assetItemHistory(itemId: Long): List<AssetHistoryPoint> {
+            // Der Dialog zeigt nur die letzten 90 Tage; der Kern baut deshalb auch nur diese.
+            val raw = callWith("assetItemHistoryLast", itemId, 90) as? List<*>
+                ?: throw IllegalStateException("assetItemHistory lieferte keine Historie")
+            return raw.map { row ->
+                val point = row as? CoreDailyBalance
+                    ?: throw IllegalStateException("assetItemHistory lieferte einen ungültigen Punkt")
+                AssetHistoryPoint(date = point.date, valueCents = point.balanceCents)
+            }
+        }
+
+        override fun depotValuePositions(accountId: Long): List<ValuePositionRow> {
+            val raw = callWith("depotValuePositions", accountId) as? List<*>
+                ?: throw IllegalStateException("depotValuePositions lieferte keine Positionen")
+            return raw.map { row ->
+                val p = row as? CoreValuePosition
+                    ?: throw IllegalStateException("depotValuePositions lieferte eine ungültige Position")
+                ValuePositionRow(
+                    id = p.position,
+                    name = p.name,
+                    currency = p.currency.ifBlank { "EUR" },
+                    firstDate = p.firstDate,
+                    lastDate = p.lastDate,
+                    lastValueCents = p.lastValueCents,
+                    held = p.held,
+                )
+            }
+        }
+
+        override fun depotSavingsPlans(accountId: Long, months: Int, endOffsetMonths: Int): List<SavingsPlanRow> {
+            val dashboard = callWith("depotSavingsPlans", accountId, months, endOffsetMonths)
+                as? CoreInvestmentDashboard
+                ?: return emptyList()
+            return dashboard.plans.map { plan ->
+                SavingsPlanRow(
+                    id = plan.merchant.key.ifBlank { plan.merchant.name },
+                    merchant = plan.merchant.name.ifBlank { plan.merchant.key },
+                    monthlyCents = plan.monthlyCents,
+                    active = plan.active,
+                    lastDate = plan.lastDate,
+                    totalInvestedCents = plan.totalInvestedCents,
+                )
+            }
+        }
+
+        override fun listTangibleAccountIds(): List<Long> {
+            val raw = callWith("listTangibleAccountIds") as? List<*> ?: return emptyList()
+            return raw.mapNotNull { (it as? Number)?.toLong() }
+        }
+
+        override fun createTangibleAccount(name: String): Long =
+            (callWith("createTangibleAccount", name) as? Number)?.toLong()
+                ?: throw IllegalStateException("createTangibleAccount did not return an id")
+
+        override fun assetItemPointDates(itemId: Long): List<String> {
+            val assets = callNoArgs("listAllAssetItems") as? List<CoreAssetItem> ?: return emptyList()
+            val item = assets.firstOrNull { it.id == itemId } ?: return emptyList()
+            return (item.quantities.map { it.date } + item.values.map { it.date }).distinct()
+        }
+
+        override fun saveAssetItem(asset: TangibleAsset): Long {
+            val accountId = asset.accountId.toLongOrNull()
+                ?: throw IllegalStateException("Sachwert hat kein gültiges Konto.")
+            val setup = CoreAssetItemSetup(
+                name = asset.name,
+                priceSource = asset.priceSource,
+                weightGrams = asset.weightGrams,
+                purityPermille = asset.purityPermille,
+                interpolation = if (asset.interpolation == "STEP") {
+                    CoreAssetInterpolation.STEP
+                } else {
+                    CoreAssetInterpolation.LINEAR
+                },
+                purchaseDate = asset.acquiredDate.toString(),
+                quantity = asset.quantity,
+                purchasePriceCents = asset.purchasePriceCents,
+                startValueCents = asset.startValueCents,
+                note = asset.note,
+                symbol = asset.symbol,
+            )
+            val itemId = asset.id.toLongOrNull()
+            val result = callWith("saveAssetItem", accountId, itemId, setup) as? Number
+                ?: throw IllegalStateException("saveAssetItem did not return an id")
+            return result.toLong()
+        }
+
+        override fun setAssetValue(itemId: Long, date: String, valueCents: Long) {
+            callWith("setAssetValue", itemId, date, valueCents)
+        }
+
+        override fun deleteAssetItem(itemId: Long) {
+            callWith("deleteAssetItem", itemId)
+        }
+
+        override fun setAssetClassOverride(securityKey: String, value: String?) {
+            val core = value?.let { CoreAssetClass.valueOf(it) }
+            callWith("setAssetClassOverride", securityKey, core)
+        }
+
+        override fun setInstrumentOverride(securityKey: String, value: String?) {
+            val core = value?.let { CoreInstrumentKind.valueOf(it) }
+            callWith("setInstrumentOverride", securityKey, core)
+        }
 
         override suspend fun fetchLogo(domain: String): ByteArray? =
             callSuspendWith("fetchLogo", domain) as? ByteArray
+
+        override suspend fun refreshAssetPrices(force: Boolean): AssetPriceRefresh {
+            val raw = callSuspendWith("refreshAssetPrices", force) as? CoreAssetPriceRefresh
+                ?: throw IllegalStateException("refreshAssetPrices did not return a result")
+            return AssetPriceRefresh(
+                requested = raw.requested,
+                pricesStored = raw.pricesStored.toInt(),
+                error = raw.error,
+            )
+        }
 
         override fun listAllDocuments(filter: DocumentFilter): List<DocumentInfo> {
             val coreFilter = CoreDocumentFilter(
@@ -2748,6 +3129,7 @@ private fun CoreSyncSummary.toApp(): SyncSummary = SyncSummary(
     transactionsCategorized = transactionsCategorized.toInt(),
     transactionsSkippedArchived = transactionsSkippedArchived.toInt(),
     documentsImported = documentsImported.toInt(),
+    documentsDuplicate = documentsDuplicate.toInt(),
     securityTransactions = securityTransactions.toInt(),
     holdings = holdings.toInt(),
     newAccounts = newAccounts,

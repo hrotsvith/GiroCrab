@@ -22,7 +22,7 @@ final class AdvanziaWorkflow {
     private let pin: VaultPin
     private let statementAccount: Int64?
     private let months: UInt8
-    private let refreshAccountID: Int64?
+    let refreshAccountID: Int64?
     private let makeSession: @MainActor (AdvanziaProfile, VaultPin, String?) -> any AdvanziaSessionDriving
     private let keychain: AdvanziaKeychainClient
     private var initialPassword: String?
@@ -262,6 +262,7 @@ final class AdvanziaWorkflow {
         var added = 0, failed = 0
         var attempted = false
         var completed = false
+        var handedIn = false  // a PDF reached the vault, stored or as a copy that got its account (#4111)
         defer {
             if let model, model.isCurrent(pin), attempted || failed > 0 {
                 let outcome: SyncLogOutcome = failed == 0 ? .ok : (added > 0 ? .partial : .error)
@@ -269,7 +270,7 @@ final class AdvanziaWorkflow {
                 let interrupted: SyncLogOutcome = added > 0 ? .partial : .cancelled
                 model.logSync(connectionID: connection.id, source: .statements, outcome: completed ? outcome : interrupted,
                               message: statementResult(added: added, failed: failed))
-                if added > 0 { model.documentsVersion += 1 }
+                if handedIn { model.documentsVersion += 1 }
             }
         }
         do {
@@ -294,6 +295,7 @@ final class AdvanziaWorkflow {
                             let stored = try await pin.run { try $0.importAdvanziaStatement(connectionId: id,
                                 bankAccountId: account, profileId: profile, targetAccountId: target, statement: statement,
                                 pdfBase64: bytes) }
+                            handedIn = true
                             if stored { added += 1 }
                         } catch is CancellationError { return }
                         catch let error as AdvanziaBrowserError where ["AUTH", "ACCOUNT", "TIMEOUT"].contains(error.code) {
@@ -343,9 +345,17 @@ final class AdvanziaWorkflow {
     }
     func restart() {
         guard mayRun(), let model else { return }  // else this one stays, to try again later
+        pause(in: model).start?()
+    }
+    /// Ends it. What it returns begins from the start, with a new login at the bank.
+    func pause(in model: AppModel) -> RequestedFetch {
         cancel()
-        model.startAdvanzia(connection, statementAccount: statementAccount, months: months,
-                            refreshAccountID: refreshAccountID)
+        let targets = SyncTargets(statementsAccountID: statementAccount, advanziaAccountID: refreshAccountID)
+        return RequestedFetch(login: connection.id, targets: targets, vaultRevision: model.vaultRevision) {
+            [weak model, connection, statementAccount, months, refreshAccountID] in
+            model?.startAdvanzia(connection, by: .app, statementAccount: statementAccount, months: months,
+                                 refreshAccountID: refreshAccountID)
+        }
     }
     func cancel() {
         guard !stopped else { return }

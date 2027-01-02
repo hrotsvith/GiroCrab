@@ -222,6 +222,49 @@ pub(crate) fn keep_listed_of_stored(
     Ok(())
 }
 
+/// A document of a statement fetched by number. The vault may keep it under `source` with the
+/// hash of its content added ([`mailbox::statement_source`]), so the content tells it apart from
+/// another document of the same period.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct StatementDoc {
+    source: String,
+    sha256: String,
+    len: u64,
+    title: String,
+}
+
+/// `state` is being stored: a statement fetched by number stays remembered only while all of its
+/// documents are in the vault. One deleted while the fetch ran was forgotten in the stored state
+/// only, and the fetch's copy must not bring it back (#3020). Also for the state of a failed fetch.
+pub(crate) fn keep_statements_in_vault(
+    db: &rusqlite::Connection,
+    state: &mut SecretJson,
+) -> CoreResult<()> {
+    let Ok(mut st) = state.decode::<FinTsState>() else {
+        return Ok(()); // another connector's state
+    };
+    let mut changed = false;
+    for known in st.statement_sources.values_mut() {
+        let before = known.len();
+        let mut kept = std::collections::BTreeMap::new();
+        for (key, docs) in std::mem::take(known) {
+            let mut stored = true;
+            for doc in &docs {
+                stored &= mailbox::statement_stored(db, doc)?;
+            }
+            if stored {
+                kept.insert(key, docs);
+            }
+        }
+        changed |= kept.len() != before;
+        *known = kept;
+    }
+    if changed {
+        *state = SecretJson::encode(&st)?;
+    }
+    Ok(())
+}
+
 /// Persisted between syncs (in bank_connections.state_json).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct FinTsState {
@@ -270,6 +313,18 @@ struct FinTsState {
     /// them. Saved in the same transaction as the PDFs (`store_fetch`).
     #[serde(default)]
     pending_receipts: Vec<String>,
+    /// HIEKAS: a single statement can be requested by its number (and year).
+    #[serde(default)]
+    eka_by_number: bool,
+    /// Account label -> statements (`year/number`) already fetched with their documents, so the explicit fetch asks the bank for each one only once. Saved
+    /// together with the PDFs; deleting one of them forgets the statement (#3020).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    statement_sources: HashMap<String, std::collections::BTreeMap<String, Vec<StatementDoc>>>,
+    /// Account label -> statements (`year/number`) the bank refused when asked for by number: the
+    /// next fetch asks for them after the ones not tried yet, the longest not asked for first, so
+    /// three that are always refused do not keep the older ones out.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    statements_refused: HashMap<String, Vec<String>>,
     /// The bank accepted the TAN medium only as `SO:<name>` (BestSign security
     /// object); the user enters the plain device name.
     #[serde(default)]
@@ -332,10 +387,6 @@ struct FinTsState {
     /// months does not ask beyond the 90 days banks serve without a TAN at every sync.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     listed: HashMap<String, ListedPeriod>,
-    /// The login's sole Girokonto (if unambiguous), learned from `HIUPD`/account list
-    /// so `postfach_only` fetches assign general mailbox notices to it (#2633).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    default_postfach_account: Option<String>,
     /// Persisted account identities (external_ref, IBAN, account number) from the
     /// last FinTS account list, reused by `postfach_only` fetches (#2633).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -645,7 +696,7 @@ impl FinTsConnector {
             dialog_hktan_version: None,
             stored: FinTsState::default(),
             order_submitted: false,
-            result: TransferResult::default(),
+            result: TransferResult::unconfirmed(),
             new_order_id: None,
             old_order_id: String::new(),
             order: None,
@@ -679,7 +730,6 @@ impl FinTsConnector {
         host: &str,
         login_accounts: &[super::sparkasse_postfach::LoginAccount],
         wanted_refs: &[&str],
-        default_account: Option<&str>,
     ) -> CoreResult<super::sparkasse_postfach::PostfachFetchResult> {
         // Close the FinTS dialog before running HTTP calls or waiting for a pushTAN.
         let sec = self.sec();
@@ -699,7 +749,6 @@ impl FinTsConnector {
             portal.as_ref(),
             login_accounts,
             wanted_refs,
-            default_account,
             &mut self.st.postfach,
         )
         .await;
@@ -737,26 +786,6 @@ fn to_login_accounts(
             )
         })
         .collect()
-}
-
-/// The login's sole Girokonto (mirroring `comdirect_postbox::default_account`),
-/// or its sole account if there is no Girokonto. Several checking accounts stay
-/// `None` so general mailbox notices are never filed on an arbitrary account.
-fn default_postfach_account(accounts: &[(SepaAccount, Option<UpdAccount>)]) -> Option<String> {
-    let mut checking = accounts
-        .iter()
-        .filter(|(_, u)| {
-            u.as_ref()
-                .map(|u| kind_from_code(u.kind_code))
-                .unwrap_or(AccountKind::Checking)
-                == AccountKind::Checking
-        })
-        .map(|(a, _)| account_label(a));
-    match (checking.next(), checking.next()) {
-        (Some(only), None) => Some(only),
-        (None, _) if accounts.len() == 1 => accounts.first().map(|(a, _)| account_label(a)),
-        _ => None,
-    }
 }
 
 /// FinTS bank errors on Sparkassen indicating that PDF statements (`HKEKA`/`HKEKP`)
@@ -963,15 +992,8 @@ impl BankConnector for FinTsConnector {
                     num,
                 )]
             };
-            let default_acc = self.st.default_postfach_account.clone();
             let spk = self
-                .run_sparkasse_postfach(
-                    ctx,
-                    host,
-                    &login_accounts,
-                    &[wanted.as_str()],
-                    default_acc.as_deref(),
-                )
+                .run_sparkasse_postfach(ctx, host, &login_accounts, &[wanted.as_str()])
                 .await?;
             return Ok(FetchResult {
                 documents: spk.documents,
@@ -991,7 +1013,6 @@ impl BankConnector for FinTsConnector {
             splits,
         } = self.account_list(ctx).await;
         if self.sparkasse_postfach_host().is_some() && !accounts.is_empty() {
-            self.st.default_postfach_account = default_postfach_account(&accounts);
             self.st.postfach_accounts = to_login_accounts(&accounts);
         }
         // A rejected HKSPA only matters when the UPD lists no account either: flatex
@@ -1038,6 +1059,21 @@ impl BankConnector for FinTsConnector {
                 match self.statements_pdf(ctx, acc, wanted).await {
                     Ok(d) => {
                         result.documents = d;
+                        // Statements another program already collected are no longer "new":
+                        // the plain request leaves them out, the bank's overview (HKKAU)
+                        // still names them (#2378).
+                        let overview = self.st.eka_by_number
+                            && tx == "HKEKA"
+                            && self.bank_supports("HKKAU")
+                            // its PDFs would be dropped, so nothing may be remembered as fetched
+                            && !ctx.skipped_accounts.contains(wanted)
+                            && upd.as_ref().is_none_or(|u| u.allows("HKKAU"));
+                        if overview {
+                            let older = self.statements_by_number(ctx, acc, wanted).await;
+                            result.documents.extend(older.documents);
+                            result.hints.extend(older.hint);
+                            result.warnings.extend(older.warning);
+                        }
                         result.state = Some(SecretJson::encode(&self.st)?);
                         return Ok(result);
                     }
@@ -1056,15 +1092,8 @@ impl BankConnector for FinTsConnector {
             if let Some(host) = spk_host {
                 self.note_fints_statements_denied(wanted);
                 let login_accounts = to_login_accounts(&accounts);
-                let default_acc = self.st.default_postfach_account.clone();
                 let spk = self
-                    .run_sparkasse_postfach(
-                        ctx,
-                        host,
-                        &login_accounts,
-                        &[wanted.as_str()],
-                        default_acc.as_deref(),
-                    )
+                    .run_sparkasse_postfach(ctx, host, &login_accounts, &[wanted.as_str()])
                     .await?;
                 result.documents = spk.documents;
                 result.documents_incomplete = spk.incomplete;
@@ -1677,15 +1706,8 @@ impl BankConnector for FinTsConnector {
             if has_trust {
                 let login_accounts = to_login_accounts(&accounts);
                 let wanted: Vec<&str> = postfach_due.iter().map(String::as_str).collect();
-                let default_acc = self.st.default_postfach_account.clone();
                 match self
-                    .run_sparkasse_postfach(
-                        ctx,
-                        host,
-                        &login_accounts,
-                        &wanted,
-                        default_acc.as_deref(),
-                    )
+                    .run_sparkasse_postfach(ctx, host, &login_accounts, &wanted)
                     .await
                 {
                     Ok(spk) => {
@@ -1771,6 +1793,8 @@ impl BankConnector for FinTsConnector {
             pf.documents.clone_from(&stored.documents);
             pf.sources.clone_from(&stored.sources);
         }
+        kept.statement_sources
+            .clone_from(&self.stored.statement_sources);
         SecretJson::encode(&kept).ok()
     }
 
@@ -1864,6 +1888,11 @@ impl BankConnector for FinTsConnector {
         self.order_submitted
     }
 
+    fn approval_open_in_app(&self) -> bool {
+        let open = self.vop_resume.as_ref();
+        open.is_some_and(|(c, _)| c.kind == crate::connectors::ChallengeKind::DecoupledPush)
+    }
+
     fn new_order_id(&self) -> Option<String> {
         self.new_order_id.clone()
     }
@@ -1925,6 +1954,8 @@ mod sca_seen_tests {
         c.st = c.stored.clone();
         // a PDF page read before the error: its receipt code went into the state
         c.st.pending_receipts.push("bb".into());
+        c.st.statement_sources
+            .insert("a".into(), [("2026/10".to_string(), vec![])].into());
         assert!(c.learn_sca("HKCAZ", &reply(&["0030"])));
         let kept: FinTsState = c
             .state_after_failed_fetch()
@@ -1933,6 +1964,7 @@ mod sca_seen_tests {
             .unwrap();
         assert!(kept.sca_seen.contains("HKCAZ"));
         assert_eq!(kept.pending_receipts, vec!["aa".to_string()]);
+        assert!(kept.statement_sources.is_empty());
     }
 
     #[test]

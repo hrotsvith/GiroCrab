@@ -140,6 +140,7 @@ extension AppModel {
             }
             toast = String(localized: "\(c.displayName): \(s.transactionsImported) neue Buchungen, \(s.transactionsCategorized) kategorisiert")
                 + Self.skippedArchivedNote(s)
+            webLoginImportedInSyncRun(c, s)
             reloadAll()
             // several cards behind one login (#243): new ones wait for the choice
             checkPendingAccountSelection()
@@ -183,7 +184,8 @@ extension AppModel {
             }
             return try vault.importPortalStatements(connectionId: id, cardKey: card, cardNumber: number, statements: statements)
         }), isCurrent(pin) else { return (0, fetched.failed + statements.count) }
-        if added > 0 { documentsVersion += 1 }
+        // also without a new statement: a stored copy may have got the card's account (#4111)
+        documentsVersion += 1
         return (Int(added), fetched.failed)
     }
 
