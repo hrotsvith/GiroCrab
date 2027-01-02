@@ -291,7 +291,8 @@ private fun DepotTab(
                 TextButton(onClick = { onScope(null) }) { Text("Alle Depots") }
                 state.data.accounts.filter { it.kind == AccountKind.Depot }.forEach { acc ->
                     TextButton(onClick = { onScope(acc.id) }) {
-                        Text(if (acc.id == state.selectedAccountId) "✓ ${acc.name}" else acc.name)
+                        val name = if (m) MASK else acc.name
+                        Text(if (acc.id == state.selectedAccountId) "✓ $name" else name)
                     }
                 }
             }
@@ -865,7 +866,7 @@ private fun LoanEditorDialog(
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     "Für Kredite ohne eigenes Konto bei der Bank, z. B. einen Autokredit. Die Restschuld gilt " +
-                        "zum Stichtag; Raten danach zieht der Kern ab.",
+                        "zum Stichtag; Raten nach dem Stichtag werden abgezogen.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

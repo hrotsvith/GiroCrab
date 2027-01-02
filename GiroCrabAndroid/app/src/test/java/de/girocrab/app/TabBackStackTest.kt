@@ -12,14 +12,8 @@ class TabBackStackTest {
     }
 
     @Test
-    fun popFromPortfolioWithEmptyHistoryReturnsToAccounts() {
-        val popped = TabBackStack.pop(emptyList(), MainTab.Portfolio)
-        assertEquals(MainTab.Accounts to emptyList<MainTab>(), popped)
-    }
-
-    @Test
     fun popFromOtherTabWithEmptyHistoryReturnsToBookings() {
-        for (tab in listOf(MainTab.Accounts, MainTab.Analytics, MainTab.Payments, MainTab.More)) {
+        for (tab in MainTab.entries - MainTab.Bookings) {
             val popped = TabBackStack.pop(emptyList(), tab)
             assertEquals(MainTab.Bookings to emptyList<MainTab>(), popped)
         }

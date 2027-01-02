@@ -2,8 +2,7 @@ package de.girocrab.app
 
 /**
  * Tracks visited main tabs so the Android system Back button navigates back through recent tabs
- * (and from [MainTab.Portfolio] back to [MainTab.Accounts], or any non-home tab back to
- * [MainTab.Bookings]) instead of immediately closing the app.
+ * (and from any non-home tab back to [MainTab.Bookings]) instead of immediately closing the app.
  */
 object TabBackStack {
     private const val MAX_HISTORY = 20
@@ -20,7 +19,6 @@ object TabBackStack {
             return history.last() to history.dropLast(1)
         }
         return when (current) {
-            MainTab.Portfolio -> MainTab.Accounts to emptyList()
             MainTab.Bookings -> null
             else -> MainTab.Bookings to emptyList()
         }

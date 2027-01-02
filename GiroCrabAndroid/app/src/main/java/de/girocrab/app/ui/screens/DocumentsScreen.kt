@@ -19,7 +19,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material3.AlertDialog
@@ -42,7 +41,6 @@ import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -79,7 +77,6 @@ fun DocumentsScreen(
     onMarkAllSeen: () -> Unit,
     onOpen: (DocumentInfo) -> Unit,
     modifier: Modifier = Modifier,
-    onBack: (() -> Unit)? = null,
     onImport: () -> Unit = {},
     /** 4.1: export visible/all documents into a SAF folder, optionally under an account subfolder. */
     onExport: (List<Long>, String) -> Unit = { _, _ -> },
@@ -176,42 +173,6 @@ fun DocumentsScreen(
     Scaffold(
         modifier = modifier,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
-        topBar = {
-            TopAppBar(
-                windowInsets = WindowInsets(0, 0, 0, 0),
-                title = {
-                    Text(
-                        "Belege & Postbox",
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.testTag("documents-title"),
-                    )
-                },
-                navigationIcon = {
-                    if (onBack != null) {
-                        IconButton(onClick = onBack, modifier = Modifier.testTag("documents-back")) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = stringResource(R.string.documents_back))
-                        }
-                    }
-                },
-                actions = {
-                    IconButton(
-                        onClick = { onExport(exportIds, exportSubfolder) },
-                        enabled = !masked && visible.isNotEmpty(),
-                        modifier = Modifier.testTag("document-export"),
-                    ) { Icon(Icons.Default.FileDownload, contentDescription = "Belege exportieren") }
-                    IconButton(
-                        onClick = onImport,
-                        modifier = Modifier.testTag("document-import"),
-                    ) { Icon(Icons.Filled.Add, contentDescription = stringResource(R.string.documents_add)) }
-                    IconButton(
-                        onClick = onMarkAllSeen,
-                        enabled = state.unseenDocuments > 0,
-                        modifier = Modifier.testTag("document-mark-all"),
-                    ) { Icon(Icons.Filled.DoneAll, contentDescription = stringResource(R.string.documents_mark_all_read)) }
-                },
-            )
-        },
         bottomBar = {
             if (selectedDocs.isNotEmpty()) {
                 BottomAppBar(windowInsets = WindowInsets(0, 0, 0, 0)) {
@@ -305,13 +266,29 @@ fun DocumentsScreen(
                         }
                     }
                 }
-                OutlinedTextField(
-                    value = search,
-                    onValueChange = { search = it },
-                    label = { Text("Suchen") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth().testTag("document-search"),
-                )
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = search,
+                        onValueChange = { search = it },
+                        label = { Text("Suchen") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f).testTag("document-search"),
+                    )
+                    IconButton(
+                        onClick = { onExport(exportIds, exportSubfolder) },
+                        enabled = !masked && visible.isNotEmpty(),
+                        modifier = Modifier.testTag("document-export"),
+                    ) { Icon(Icons.Default.FileDownload, contentDescription = "Belege exportieren") }
+                    IconButton(
+                        onClick = onImport,
+                        modifier = Modifier.testTag("document-import"),
+                    ) { Icon(Icons.Filled.Add, contentDescription = stringResource(R.string.documents_add)) }
+                    IconButton(
+                        onClick = onMarkAllSeen,
+                        enabled = state.unseenDocuments > 0,
+                        modifier = Modifier.testTag("document-mark-all"),
+                    ) { Icon(Icons.Filled.DoneAll, contentDescription = stringResource(R.string.documents_mark_all_read)) }
+                }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterMenu(
                         label = accountLabel,

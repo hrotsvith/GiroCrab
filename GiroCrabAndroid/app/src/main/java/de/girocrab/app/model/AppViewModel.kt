@@ -5498,7 +5498,7 @@ class AppViewModel(
                     },
                     onFailure = { e ->
                         _state.update {
-                            it.copy(selectionKpi = null, error = errorText("KPI", e))
+                            it.copy(selectionKpi = null, error = errorText("Auswahl-Summen", e))
                         }
                     },
                 )
@@ -5746,7 +5746,7 @@ class AppViewModel(
 
     /** Core ids are numeric; a demo id here would write to the wrong row, so it fails loudly. */
     private fun coreId(id: String): Long =
-        id.toLongOrNull() ?: throw IllegalStateException("„$id“ ist keine Kern-Id")
+        id.toLongOrNull() ?: throw IllegalStateException("Dieser Eintrag kann nicht verwendet werden.")
 
     private fun errorText(what: String, e: Throwable): String =
         "$what fehlgeschlagen: " + (e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName)
@@ -6236,7 +6236,7 @@ class AppViewModel(
         val coreIds = ids.mapNotNull { it.toLongOrNull() }
         if (coreIds.isEmpty()) return
         queueWriteWithAfter(
-            "Alle als gelesen",
+            "Alle als geprüft",
             write = { v -> v.setCheckedForIds(coreIds, true) },
             after = { _ -> _state.update { it.copy(undoCheckedIds = ids) } },
         )
@@ -6257,7 +6257,7 @@ class AppViewModel(
         val coreIds = ids.mapNotNull { it.toLongOrNull() }
         if (coreIds.isEmpty()) return
         queueWriteWithAfter(
-            "Alle als gelesen zurücknehmen",
+            "Alle als geprüft zurücknehmen",
             write = { v -> v.setCheckedForIds(coreIds, false) },
             after = { _ -> _state.update { it.copy(undoCheckedIds = emptyList()) } },
         )
@@ -10004,7 +10004,7 @@ class AppViewModel(
                             throw e
                         }
                         // Nach dem try/catch ist run gesetzt (Abbruch wirft oben).
-                        val started = run ?: error("Sync-Handle nach dem Start verloren")
+                        val started = run ?: error("Der Abruf konnte nicht gestartet werden.")
                         // See launchSync: only the bridge call leaves the main thread — the drive
                         // loop and its state publication stay on Main.
                         val summary = finishQuietRun(started, withContext(Dispatchers.IO) { started.start() }, generation)
@@ -10587,7 +10587,7 @@ class AppViewModel(
         val id = bookingId.toLongOrNull()
         if (id == null) {
             _state.update {
-                it.copy(error = "Als wiederkehrend markieren fehlgeschlagen: „$bookingId“ ist keine Kern-Id.")
+                it.copy(error = "Als wiederkehrend markieren fehlgeschlagen: Dieser Eintrag kann nicht geändert werden.")
             }
             return
         }
